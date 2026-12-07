@@ -56,3 +56,11 @@ handoff-devlog.md
 .cache/
 coverage/
 .wasm-pack/
+
+# Reference projects studied locally (unkernel core is GPL-2.0; never vendor into this MIT repo)
+/unkernel-main/
+/wasmdroid-main/
+
+
+
+.agents/

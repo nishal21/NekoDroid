@@ -209,8 +209,6 @@
         // UBFX R1, R6, #10, #4 → E7E31556 (from goldfish zlib_inflate)
         let program: Vec<u8> = [0xE7E31556u32.to_le_bytes()].concat();
         let mut cpu = cpu_with_program(&program);
-        // Bitfields arm after earlyprintk banner (see decode gate).
-        cpu.mmu.uart_lines.push("Uncompressing Linux...".into());
         // hold-like value with HCLEN=13 at bits[13:10]
         cpu.regs.write(6, (13u32 << 10) | (29 << 5) | 26);
         cpu.step();
@@ -225,6 +223,49 @@
         cpu.regs.write(4, 0xABCD_1234);
         cpu.step();
         assert_eq!(cpu.regs.read(4), 0x1234, "UXTH should keep low halfword");
+    }
+
+    fn run_one(instr: u32, setup: &[(usize, u32)]) -> Cpu {
+        let mut cpu = cpu_with_program(&instr.to_le_bytes());
+        for &(r, v) in setup {
+            cpu.regs.write(r, v);
+        }
+        cpu.step();
+        cpu
+    }
+
+    #[test]
+    fn test_uxtah_accumulates() {
+        // UXTAH R0, R6, R0 (linux __nla_reserve: nla + nla_len)
+        let cpu = run_one(0xE6F60070, &[(0, 0xFFFF_0007), (6, 0xCE87_1C20)]);
+        assert_eq!(cpu.regs.read(0), 0xCE87_1C27);
+    }
+
+    #[test]
+    fn test_media_reverse_and_sign_extend() {
+        assert_eq!(run_one(0xE6BF0F31, &[(1, 0x1122_3344)]).regs.read(0), 0x4433_2211); // REV
+        assert_eq!(run_one(0xE6BF0FB1, &[(1, 0x1122_3344)]).regs.read(0), 0x2211_4433); // REV16
+        assert_eq!(run_one(0xE6FF0FB1, &[(1, 0x0000_0080)]).regs.read(0), 0xFFFF_8000); // REVSH
+        assert_eq!(run_one(0xE6AF0071, &[(1, 0x0000_0080)]).regs.read(0), 0xFFFF_FF80); // SXTB
+    }
+
+    #[test]
+    fn test_ssat_usat_clamp_and_set_q() {
+        let cpu = run_one(0xE6A70011, &[(1, 300)]); // SSAT R0, #8, R1
+        assert_eq!(cpu.regs.read(0), 127);
+        assert_ne!(cpu.regs.cpsr() & (1 << 27), 0, "Q flag set on saturation");
+        let cpu = run_one(0xE6E80011, &[(1, (-5i32) as u32)]); // USAT R0, #8, R1
+        assert_eq!(cpu.regs.read(0), 0);
+    }
+
+    #[test]
+    fn test_smmul_and_pkhbt() {
+        // SMMUL R0, R1, R2: high word of signed 64-bit product
+        let cpu = run_one(0xE750F211, &[(1, 0x4000_0000), (2, (-8i32) as u32)]);
+        assert_eq!(cpu.regs.read(0), 0xFFFF_FFFE);
+        // PKHBT R0, R1, R2, LSL #16
+        let cpu = run_one(0xE6810812, &[(1, 0xAAAA_1111), (2, 0x0000_2222)]);
+        assert_eq!(cpu.regs.read(0), 0x2222_1111);
     }
 
     #[test]
@@ -1573,6 +1614,8 @@
         .concat();
 
         let mut cpu = cpu_with_program(&program);
+        cpu.regs.set_cpsr(MODE_SVC); // control field is privileged-only
+        cpu.hle_bios_enabled = false; // PC 0x08 in SVC would hit the HLE SWI hook
         cpu.step();
         cpu.step();
         cpu.step();
@@ -1617,6 +1660,332 @@
 
         cpu.write_mem_u32(0x8000_0004, 0xCAFE_BABE);
         assert_eq!(cpu.mmu.read_u32(0x0010_0004), 0xCAFE_BABE);
+    }
+
+    #[test]
+    fn test_mmu_xn_small_page_and_large_page() {
+        let mut cpu = Cpu::new(8 * 1024 * 1024);
+        cpu.cp15.c2_ttbr0 = 0x0002_0000;
+        cpu.mmu.write_u32(0x0002_0000 + 0x2000, 0x0003_0001); // VA 0x8000_0000 → L2 @ 0x30000
+        // Small page with XN (bits[1:0] = 0b11) for VA page 1 → PA 0x0050_1000
+        cpu.mmu.write_u32(0x0003_0004, 0x0050_1003);
+        // Large page (64 KB, bits[1:0] = 0b01) for VA pages 0x10..0x1F → PA 0x0060_0000
+        for i in 0x10..0x20u32 {
+            cpu.mmu.write_u32(0x0003_0000 + i * 4, 0x0060_0001);
+        }
+        cpu.cp15.c1_sctlr = 1;
+        assert_eq!(cpu.translate_address(0x8000_1234), 0x0050_1234);
+        assert_eq!(cpu.translate_address(0x8001_ABCD), 0x0060_ABCD);
+        assert_eq!(cpu.abort_count, 0);
+    }
+
+    #[test]
+    fn test_mmu_supersection_and_ttbr1_split() {
+        let mut cpu = Cpu::new(8 * 1024 * 1024);
+        cpu.cp15.c2_ttbr0 = 0x0002_0000;
+        cpu.cp15.c2_ttbr1 = 0x0004_0000;
+        cpu.cp15.c2_ttbcr = 1; // VA >= 0x8000_0000 uses TTBR1
+        // TTBR1 table: supersection for VA 0xC000_0000 → PA 0x0100_0000 (16 MB),
+        // replicated across its 16 L1 entries as the architecture requires.
+        for i in 0xC00..0xC10u32 {
+            cpu.mmu.write_u32(0x0004_0000 + i * 4, 0x0104_0002);
+        }
+        // TTBR0 table: section VA 0x0010_0000 → PA 0x0030_0000
+        cpu.mmu.write_u32(0x0002_0000 + 4, 0x0030_0002);
+        cpu.cp15.c1_sctlr = 1;
+        assert_eq!(cpu.translate_address(0xC012_3456), 0x0112_3456);
+        assert_eq!(cpu.translate_address(0x0010_0010), 0x0030_0010);
+    }
+
+    #[test]
+    fn test_ldrex_strex_pair() {
+        // R1 = 0x100; LDREX R2,[R1]; ADD R2,R2,#1; STREX R0,R2,[R1]; STREX R3,R2,[R1]
+        let program: Vec<u8> = [
+            0xE3A01C01u32.to_le_bytes(), // MOV R1, #0x100
+            0xE1912F9Fu32.to_le_bytes(), // LDREX R2, [R1]
+            0xE2822001u32.to_le_bytes(), // ADD R2, R2, #1
+            0xE1810F92u32.to_le_bytes(), // STREX R0, R2, [R1]
+            0xE1813F92u32.to_le_bytes(), // STREX R3, R2, [R1] (monitor now clear)
+        ]
+        .concat();
+        let mut cpu = cpu_with_program(&program);
+        cpu.mmu.write_u32(0x100, 41);
+        for _ in 0..5 {
+            cpu.step();
+        }
+        assert_eq!(cpu.mmu.read_u32(0x100), 42);
+        assert_eq!(cpu.regs.read(0), 0, "first STREX succeeds");
+        assert_eq!(cpu.regs.read(3), 1, "second STREX fails without monitor");
+    }
+
+    #[test]
+    fn test_clrex_breaks_exclusive() {
+        let program: Vec<u8> = [
+            0xE3A01C01u32.to_le_bytes(), // MOV R1, #0x100
+            0xE1912F9Fu32.to_le_bytes(), // LDREX R2, [R1]
+            0xF57FF01Fu32.to_le_bytes(), // CLREX
+            0xE1810F92u32.to_le_bytes(), // STREX R0, R2, [R1]
+        ]
+        .concat();
+        let mut cpu = cpu_with_program(&program);
+        for _ in 0..4 {
+            cpu.step();
+        }
+        assert_eq!(cpu.regs.read(0), 1);
+    }
+
+    #[test]
+    fn test_ldrd_strd() {
+        // MOV R1,#0x200; LDRD R2,R3,[R1]; STRD R2,R3,[R1,#8]
+        let program: Vec<u8> = [
+            0xE3A01C02u32.to_le_bytes(), // MOV R1, #0x200
+            0xE1C120D0u32.to_le_bytes(), // LDRD R2, R3, [R1]
+            0xE1C120F8u32.to_le_bytes(), // STRD R2, R3, [R1, #8]
+        ]
+        .concat();
+        let mut cpu = cpu_with_program(&program);
+        cpu.mmu.write_u32(0x200, 0x1111_2222);
+        cpu.mmu.write_u32(0x204, 0x3333_4444);
+        for _ in 0..3 {
+            cpu.step();
+        }
+        assert_eq!(cpu.regs.read(2), 0x1111_2222);
+        assert_eq!(cpu.regs.read(3), 0x3333_4444);
+        assert_eq!(cpu.mmu.read_u32(0x200), 0x1111_2222, "LDRD must not write memory");
+        assert_eq!(cpu.mmu.read_u32(0x208), 0x1111_2222);
+        assert_eq!(cpu.mmu.read_u32(0x20C), 0x3333_4444);
+    }
+
+    #[test]
+    fn test_swp_exchanges() {
+        let program: Vec<u8> = [
+            0xE3A01C01u32.to_le_bytes(), // MOV R1, #0x100
+            0xE3A03007u32.to_le_bytes(), // MOV R3, #7
+            0xE1012093u32.to_le_bytes(), // SWP R2, R3, [R1]
+        ]
+        .concat();
+        let mut cpu = cpu_with_program(&program);
+        cpu.mmu.write_u32(0x100, 99);
+        for _ in 0..3 {
+            cpu.step();
+        }
+        assert_eq!(cpu.regs.read(2), 99);
+        assert_eq!(cpu.mmu.read_u32(0x100), 7);
+    }
+
+    #[test]
+    fn test_pld_is_hint_not_load() {
+        // MOV R1,#0x100; PLD [R1] (F5D1F000) must not load into PC
+        let program: Vec<u8> = [
+            0xE3A01C01u32.to_le_bytes(),
+            0xF5D1F000u32.to_le_bytes(),
+            0xE3A00005u32.to_le_bytes(), // MOV R0, #5
+        ]
+        .concat();
+        let mut cpu = cpu_with_program(&program);
+        cpu.mmu.write_u32(0x100, 0xDEAD_BEEF);
+        for _ in 0..3 {
+            cpu.step();
+        }
+        assert_eq!(cpu.regs.pc(), 12);
+        assert_eq!(cpu.regs.read(0), 5);
+    }
+
+    #[test]
+    fn test_cps_masks_and_unmasks_irq() {
+        let program: Vec<u8> = [
+            0xF10C0080u32.to_le_bytes(), // CPSID i
+            0xF1080080u32.to_le_bytes(), // CPSIE i
+        ]
+        .concat();
+        let mut cpu = cpu_with_program(&program);
+        cpu.regs.set_cpsr(MODE_SVC);
+        cpu.step();
+        assert_ne!(cpu.regs.cpsr() & 0x80, 0, "CPSID i sets I");
+        cpu.step();
+        assert_eq!(cpu.regs.cpsr() & 0x80, 0, "CPSIE i clears I");
+        assert_eq!(cpu.regs.cpu_mode(), MODE_SVC);
+    }
+
+    #[test]
+    fn test_blx_immediate_switches_to_thumb() {
+        // BLX #+8 with H=1 → target = 0 + 8 + 8 + 2 = 0x12, Thumb, LR = 4
+        let program = 0xFB000002u32.to_le_bytes();
+        let mut cpu = cpu_with_program(&program);
+        cpu.step();
+        assert_eq!(cpu.regs.pc(), 0x12);
+        assert!(cpu.regs.is_thumb());
+        assert_eq!(cpu.regs.lr(), 4);
+    }
+
+    #[test]
+    fn test_msr_immediate_switches_mode_with_banked_sp() {
+        // Linux cpu_init(): msr cpsr_c,#0xd2 (IRQ); mov sp,#0x400; msr cpsr_c,#0xd3 (SVC)
+        let program: Vec<u8> = [
+            0xE321F0D2u32.to_le_bytes(),
+            0xE3A0DB01u32.to_le_bytes(), // MOV SP, #0x400
+            0xE321F0D3u32.to_le_bytes(),
+            0xE320F003u32.to_le_bytes(), // WFI (MSR hint space) must be a no-op
+        ]
+        .concat();
+        let mut cpu = cpu_with_program(&program);
+        cpu.hle_bios_enabled = false;
+        cpu.regs.set_cpsr(0xD3);
+        cpu.regs.set_sp(0x800);
+        for _ in 0..2 {
+            cpu.step();
+        }
+        assert_eq!(cpu.regs.cpu_mode(), MODE_IRQ);
+        assert_eq!(cpu.regs.sp(), 0x400);
+        cpu.step();
+        assert_eq!(cpu.regs.cpu_mode(), MODE_SVC);
+        assert_eq!(cpu.regs.sp(), 0x800, "SVC SP must survive the IRQ-mode write");
+        let flags = cpu.regs.cpsr();
+        cpu.step();
+        assert_eq!(cpu.regs.cpsr(), flags);
+    }
+
+    #[test]
+    fn test_mls_subtracts() {
+        // MOV R1,#10; MOV R2,#6; MOV R3,#65; MLS R0,R1,R2,R3 → 65 - 60 = 5
+        let program: Vec<u8> = [
+            0xE3A0100Au32.to_le_bytes(),
+            0xE3A02006u32.to_le_bytes(),
+            0xE3A03041u32.to_le_bytes(),
+            0xE0603291u32.to_le_bytes(),
+        ]
+        .concat();
+        let mut cpu = cpu_with_program(&program);
+        for _ in 0..4 {
+            cpu.step();
+        }
+        assert_eq!(cpu.regs.read(0), 5);
+    }
+
+    #[test]
+    fn test_umaal() {
+        // R0=lo acc, R1=hi acc; UMAAL R0,R1,R2,R3 → R2*R3 + R0 + R1
+        let program = 0xE0410392u32.to_le_bytes();
+        let mut cpu = cpu_with_program(&program);
+        cpu.regs.write(0, 0xFFFF_FFFF);
+        cpu.regs.write(1, 0xFFFF_FFFF);
+        cpu.regs.write(2, 0xFFFF_FFFF);
+        cpu.regs.write(3, 0xFFFF_FFFF);
+        cpu.step();
+        assert_eq!(cpu.regs.read(0), 0xFFFF_FFFF);
+        assert_eq!(cpu.regs.read(1), 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn test_goldfish_irq_entry_and_subs_pc_return() {
+        let mut cpu = Cpu::new(0x10_0000);
+        cpu.hle_bios_enabled = false;
+        cpu.mmu.write_u32(0x18, 0xE25EF004); // IRQ vector: SUBS PC, LR, #4
+        cpu.mmu.write_u32(0x100, 0xE3A00001); // MOV R0, #1
+        cpu.mmu.write_u32(0x104, 0xE3A00002); // MOV R0, #2
+        cpu.regs.set_cpsr(MODE_SVC);
+        cpu.regs.set_pc(0x100);
+
+        cpu.step();
+        cpu.mmu.write_u32(0xFF00_0010, 3); // enable timer line
+        cpu.mmu.write_u32(0xFF00_300C, 0);
+        cpu.mmu.write_u32(0xFF00_3008, 0); // alarm already due
+
+        cpu.step();
+        assert_eq!(cpu.regs.pc(), 0x18);
+        assert_eq!(cpu.regs.cpu_mode(), MODE_IRQ);
+        assert_eq!(cpu.regs.lr(), 0x108, "LR_irq = next instruction + 4");
+
+        cpu.mmu.write_u32(0xFF00_3010, 1); // CLEAR_INTERRUPT
+        cpu.step();
+        assert_eq!(cpu.regs.pc(), 0x104);
+        assert_eq!(cpu.regs.cpu_mode(), MODE_SVC, "SUBS PC restores CPSR from SPSR");
+        cpu.step();
+        assert_eq!(cpu.regs.read(0), 2);
+    }
+
+    #[test]
+    fn test_ldm_caret_with_pc_restores_cpsr() {
+        // LDMIA SP!, {R0, PC}^
+        let program = 0xE8FD8001u32.to_le_bytes();
+        let mut cpu = cpu_with_program(&program);
+        cpu.hle_bios_enabled = false;
+        cpu.regs.set_cpsr(0xD2); // IRQ mode
+        cpu.regs.set_spsr(MODE_IRQ, MODE_SVC);
+        cpu.regs.set_sp(0x400);
+        cpu.mmu.write_u32(0x400, 0xAB);
+        cpu.mmu.write_u32(0x404, 0x200);
+        cpu.step();
+        assert_eq!(cpu.regs.cpu_mode(), MODE_SVC);
+        assert_eq!(cpu.regs.pc(), 0x200);
+        assert_eq!(cpu.regs.read(0), 0xAB);
+    }
+
+    #[test]
+    fn test_stm_ldm_caret_use_user_bank() {
+        // STMIA R0, {SP, LR}^ ; LDMIA R1, {SP, LR}^
+        let program: Vec<u8> = [0xE8C06000u32.to_le_bytes(), 0xE8D16000u32.to_le_bytes()].concat();
+        let mut cpu = cpu_with_program(&program);
+        cpu.hle_bios_enabled = false;
+        cpu.regs.set_cpsr(MODE_SYS);
+        cpu.regs.set_sp(0x1234);
+        cpu.regs.write(REG_LR, 0x5678);
+        cpu.regs.set_cpsr(MODE_SVC);
+        cpu.regs.set_sp(0x800);
+        cpu.regs.write(0, 0x300);
+        cpu.regs.write(1, 0x310);
+        cpu.mmu.write_u32(0x310, 0xAAAA);
+        cpu.mmu.write_u32(0x314, 0xBBBB);
+
+        cpu.step();
+        assert_eq!(cpu.mmu.read_u32(0x300), 0x1234);
+        assert_eq!(cpu.mmu.read_u32(0x304), 0x5678);
+        cpu.step();
+        assert_eq!(cpu.regs.sp(), 0x800, "SVC SP untouched");
+
+        cpu.regs.set_cpsr(MODE_SYS);
+        assert_eq!(cpu.regs.sp(), 0xAAAA);
+        assert_eq!(cpu.regs.read(REG_LR), 0xBBBB);
+    }
+
+    #[test]
+    fn test_signed_64bit_compare_loop_exits() {
+        // Kernel loop: ldrd r2,[sp,#8]; cmp r2,r8; sbcs r3,r3,r9; bge out; ...
+        let program: Vec<u8> = [
+            0xE1CD20D8u32, // LDRD R2, R3, [SP, #8]
+            0xE1520008,    // CMP R2, R8
+            0xE0D33009,    // SBCS R3, R3, R9
+            0xAA000003,    // BGE +20 (to 0x20)
+            0xE1B090C9,    // MOVS R9, R9, ASR #1
+            0xE1A08068,    // MOV R8, R8, RRX
+            0xE2855001,    // ADD R5, R5, #1
+            0xEAFFFFF7,    // B loop
+            0xE1A00000,    // out: NOP
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let mut cpu = cpu_with_program(&program);
+        cpu.regs.set_sp(0x400);
+        cpu.mmu.write_u32(0x408, 1);
+        cpu.mmu.write_u32(0x40C, 0);
+        cpu.regs.write(8, 0xFFFF_FFFF);
+        cpu.regs.write(9, 0xFFFF_FFFF);
+        for _ in 0..4 {
+            cpu.step();
+        }
+        assert_eq!(cpu.regs.read(2), 1);
+        assert_eq!(cpu.regs.read(3), 0);
+        assert_eq!(cpu.regs.pc(), 0x20, "1 >= -1 (signed 64-bit) must exit the loop");
+    }
+
+    #[test]
+    fn test_cp15_cortex_a9_ids() {
+        let mut cpu = Cpu::new(4096);
+        assert_eq!(cpu.cp15.read_register(0, 1, 0, 4) & 0xF, 3, "ID_MMFR0 must report VMSAv7");
+        cpu.cp15.write_register(13, 0, 0, 3, 0xDEAD_0000);
+        assert_eq!(cpu.cp15.read_register(13, 0, 0, 3), 0xDEAD_0000);
+        assert!(cpu.cp15.unimplemented.is_empty());
     }
 
     #[test]
@@ -1699,10 +2068,12 @@
 
         cpu.regs.set_pc(0x8000_0000);
 
-        // One step should take a Data Abort and land exactly on vector 0x10,
-        // not 0x14 (which would indicate PC was incorrectly advanced post-fault).
+        // One step should take a Prefetch Abort and land exactly on vector 0x0C,
+        // not 0x10 (which would indicate PC was incorrectly advanced post-fault).
         assert!(cpu.step());
-        assert_eq!(cpu.regs.pc(), 0x0000_0010);
+        assert_eq!(cpu.regs.pc(), 0x0000_000C);
         assert_eq!(cpu.regs.cpu_mode(), 0x17); // Abort mode
+        assert_eq!(cpu.regs.lr(), 0x8000_0004);
+        assert_eq!(cpu.cp15.c6_ifar, 0x8000_0000);
     }
 

@@ -67,8 +67,62 @@ const GOLDFISH_TTY_VERSION: u32 = 0x20;
 const GOLDFISH_TTY_CMD_WRITE_BUFFER: u32 = 2;
 const GOLDFISH_TTY_CMD_READ_BUFFER: u32 = 3;
 
-// Android Binder IPC driver MMIO region
-const BINDER_BASE: u32 = 0x0A00_0000; // Moved to avoid VRAM conflict
+// Goldfish interrupt controller (32 lines, level-triggered)
+const GOLDFISH_PIC_BASE: u32 = 0xFF00_0000;
+const GOLDFISH_PIC_STATUS: u32 = 0x00;
+const GOLDFISH_PIC_NUMBER: u32 = 0x04;
+const GOLDFISH_PIC_DISABLE_ALL: u32 = 0x08;
+const GOLDFISH_PIC_DISABLE: u32 = 0x0C;
+const GOLDFISH_PIC_ENABLE: u32 = 0x10;
+
+// Goldfish platform-device bus: Linux enumerates devices from it at boot
+const GOLDFISH_PDEV_BASE: u32 = 0xFF00_1000;
+const PDEV_REG_OP: u32 = 0x00;
+const PDEV_REG_GET_NAME: u32 = 0x04;
+const PDEV_REG_NAME_LEN: u32 = 0x08;
+const PDEV_REG_ID: u32 = 0x0C;
+const PDEV_REG_IO_BASE: u32 = 0x10;
+const PDEV_REG_IO_SIZE: u32 = 0x14;
+const PDEV_REG_IRQ: u32 = 0x18;
+const PDEV_REG_IRQ_COUNT: u32 = 0x1C;
+const PDEV_OP_INIT: u32 = 0;
+const PDEV_OP_DONE: u32 = 0;
+const PDEV_OP_ADD_DEVICE: u32 = 8;
+const PDEV_BUS_IRQ: u32 = 1;
+
+// Goldfish timer: nanosecond clock + one-shot alarm
+const GOLDFISH_TIMER_BASE: u32 = 0xFF00_3000;
+const TIMER_REG_TIME_LOW: u32 = 0x00;
+const TIMER_REG_TIME_HIGH: u32 = 0x04;
+const TIMER_REG_ALARM_LOW: u32 = 0x08;
+const TIMER_REG_ALARM_HIGH: u32 = 0x0C;
+const TIMER_REG_CLEAR_INTERRUPT: u32 = 0x10;
+const GOLDFISH_TIMER_IRQ: u32 = 3;
+
+/// A device announced on the goldfish platform bus.
+struct PdevEntry {
+    name: &'static str,
+    id: u32,
+    io_base: u32,
+    io_size: u32,
+    irq: u32,
+    irq_count: u32,
+}
+
+const GOLDFISH_PDEVS: &[PdevEntry] = &[PdevEntry {
+    name: "goldfish_tty",
+    id: 0,
+    io_base: GOLDFISH_TTY_BASE,
+    io_size: GOLDFISH_TTY_SIZE,
+    irq: 4,
+    irq_count: 1,
+}];
+
+/// Linux 3.x ARM lowmem mapping (PAGE_OFFSET 0xC0000000, PHYS_OFFSET 0).
+const KERNEL_PAGE_OFFSET: u32 = 0xC000_0000;
+
+// Android Binder IPC driver MMIO region (above a 256MB RAM so kernel memory is never shadowed)
+const BINDER_BASE: u32 = 0x1A00_0000;
 const BINDER_SIZE: u32 = 0x0010_0000;
 
 // Simplified Binder MMIO (not full ioctl driver; enough for probe + write_read stub)
@@ -248,6 +302,19 @@ pub struct Mmu {
     // ── Goldfish TTY ─────────────────────────────────────────────────
     pub goldfish_tty_data_ptr: u32,
     pub goldfish_tty_data_len: u32,
+
+    // ── Goldfish PIC / timer / platform bus ─────────────────────────
+    /// Raised lines; a Cell so MMIO reads with side effects can lower lines
+    pub goldfish_pic_pending: Cell<u32>,
+    pub goldfish_pic_enabled: u32,
+    /// Virtual clock in nanoseconds, advanced by the CPU
+    pub goldfish_time_ns: u64,
+    goldfish_time_high_latch: Cell<u32>,
+    goldfish_alarm_high: u32,
+    goldfish_alarm_ns: Option<u64>,
+    /// Next GOLDFISH_PDEVS index to announce; None until the guest writes OP_INIT
+    pdev_cursor: Cell<Option<usize>>,
+    pdev_current: Cell<usize>,
     
     // ── SD/MMC Card Interface ──────────────────────────────────────────
     /// MMC command register
@@ -392,6 +459,14 @@ impl Mmu {
             binder_tx_count: 0,
             goldfish_tty_data_ptr: 0,
             goldfish_tty_data_len: 0,
+            goldfish_pic_pending: Cell::new(0),
+            goldfish_pic_enabled: 0,
+            goldfish_time_ns: 0,
+            goldfish_time_high_latch: Cell::new(0),
+            goldfish_alarm_high: 0,
+            goldfish_alarm_ns: None,
+            pdev_cursor: Cell::new(None),
+            pdev_current: Cell::new(0),
             // SD/MMC fields
             mmc_cmd: 0,
             mmc_arg: 0,
@@ -465,6 +540,7 @@ impl Mmu {
 
     /// Returns true if address is in Android-specific MMIO regions.
     fn is_android_periph(addr: u32) -> bool {
+        Self::is_goldfish_core(addr) ||
         // Goldfish GPU framebuffer
         (addr >= GOLDFISH_FB_BASE && addr < GOLDFISH_FB_BASE + GOLDFISH_FB_SIZE) ||
         // Goldfish Pipe
@@ -533,6 +609,143 @@ impl Mmu {
     /// Recomputes VIC output wire based on active+enabled interrupts.
     pub fn update_vic(&mut self) {
         self.irq_pending = (self.vic_int_status & self.vic_int_enable) != 0;
+    }
+
+    // ── Goldfish PIC / timer / platform bus ───────────────────────────
+
+    fn is_goldfish_core(addr: u32) -> bool {
+        (GOLDFISH_PIC_BASE..GOLDFISH_PIC_BASE + 0x2000).contains(&addr)
+            || (GOLDFISH_TIMER_BASE..GOLDFISH_TIMER_BASE + 0x1000).contains(&addr)
+    }
+
+    /// Number of platform-bus devices announced so far (None before the guest's OP_INIT).
+    pub fn pdev_announced(&self) -> Option<usize> {
+        self.pdev_cursor.get()
+    }
+
+    /// CPU IRQ input: the VIC wire OR any enabled goldfish PIC line.
+    pub fn irq_line(&self) -> bool {
+        self.irq_pending || (self.goldfish_pic_pending.get() & self.goldfish_pic_enabled) != 0
+    }
+
+    fn goldfish_raise(&self, irq: u32) {
+        self.goldfish_pic_pending.set(self.goldfish_pic_pending.get() | (1 << irq));
+    }
+
+    fn goldfish_lower(&self, irq: u32) {
+        self.goldfish_pic_pending.set(self.goldfish_pic_pending.get() & !(1 << irq));
+    }
+
+    /// Advances the goldfish virtual clock and fires the alarm when due.
+    pub fn advance_goldfish_clock(&mut self, ns: u64) {
+        self.goldfish_time_ns = self.goldfish_time_ns.wrapping_add(ns);
+        if let Some(alarm) = self.goldfish_alarm_ns {
+            if self.goldfish_time_ns >= alarm {
+                self.goldfish_alarm_ns = None;
+                self.goldfish_raise(GOLDFISH_TIMER_IRQ);
+            }
+        }
+    }
+
+    /// Converts a kernel lowmem virtual address to physical; other addresses pass through.
+    fn kernel_va_to_pa(&self, addr: u32) -> u32 {
+        let pa = addr.wrapping_sub(KERNEL_PAGE_OFFSET);
+        if addr >= KERNEL_PAGE_OFFSET && (pa as usize) < self.ram.len() {
+            pa
+        } else {
+            addr
+        }
+    }
+
+    fn read_goldfish_core(&self, addr: u32) -> u32 {
+        if (GOLDFISH_PIC_BASE..GOLDFISH_PIC_BASE + 0x1000).contains(&addr) {
+            let active = self.goldfish_pic_pending.get() & self.goldfish_pic_enabled;
+            return match addr - GOLDFISH_PIC_BASE {
+                GOLDFISH_PIC_STATUS => active.count_ones(),
+                GOLDFISH_PIC_NUMBER => if active == 0 { 0 } else { active.trailing_zeros() },
+                _ => 0,
+            };
+        }
+        if (GOLDFISH_PDEV_BASE..GOLDFISH_PDEV_BASE + 0x1000).contains(&addr) {
+            let dev = GOLDFISH_PDEVS.get(self.pdev_current.get());
+            return match addr - GOLDFISH_PDEV_BASE {
+                PDEV_REG_OP => match self.pdev_cursor.get() {
+                    Some(idx) if idx < GOLDFISH_PDEVS.len() => {
+                        self.pdev_current.set(idx);
+                        self.pdev_cursor.set(Some(idx + 1));
+                        PDEV_OP_ADD_DEVICE
+                    }
+                    _ => {
+                        self.goldfish_lower(PDEV_BUS_IRQ);
+                        PDEV_OP_DONE
+                    }
+                },
+                PDEV_REG_NAME_LEN => dev.map_or(0, |d| d.name.len() as u32),
+                PDEV_REG_ID => dev.map_or(0, |d| d.id),
+                PDEV_REG_IO_BASE => dev.map_or(0, |d| d.io_base),
+                PDEV_REG_IO_SIZE => dev.map_or(0, |d| d.io_size),
+                PDEV_REG_IRQ => dev.map_or(0, |d| d.irq),
+                PDEV_REG_IRQ_COUNT => dev.map_or(0, |d| d.irq_count),
+                _ => 0,
+            };
+        }
+        if (GOLDFISH_TIMER_BASE..GOLDFISH_TIMER_BASE + 0x1000).contains(&addr) {
+            return match addr - GOLDFISH_TIMER_BASE {
+                TIMER_REG_TIME_LOW => {
+                    self.goldfish_time_high_latch.set((self.goldfish_time_ns >> 32) as u32);
+                    self.goldfish_time_ns as u32
+                }
+                TIMER_REG_TIME_HIGH => self.goldfish_time_high_latch.get(),
+                _ => 0,
+            };
+        }
+        0
+    }
+
+    fn write_goldfish_core(&mut self, addr: u32, val: u32) {
+        if (GOLDFISH_PIC_BASE..GOLDFISH_PIC_BASE + 0x1000).contains(&addr) {
+            match addr - GOLDFISH_PIC_BASE {
+                GOLDFISH_PIC_DISABLE_ALL => self.goldfish_pic_enabled = 0,
+                GOLDFISH_PIC_DISABLE => self.goldfish_pic_enabled &= !(1 << (val & 31)),
+                GOLDFISH_PIC_ENABLE => self.goldfish_pic_enabled |= 1 << (val & 31),
+                _ => {}
+            }
+            return;
+        }
+        if (GOLDFISH_PDEV_BASE..GOLDFISH_PDEV_BASE + 0x1000).contains(&addr) {
+            match addr - GOLDFISH_PDEV_BASE {
+                PDEV_REG_OP if val == PDEV_OP_INIT => {
+                    self.pdev_cursor.set(Some(0));
+                    self.goldfish_raise(PDEV_BUS_IRQ);
+                }
+                PDEV_REG_GET_NAME => {
+                    if let Some(dev) = GOLDFISH_PDEVS.get(self.pdev_current.get()) {
+                        let dst = self.kernel_va_to_pa(val);
+                        for (i, b) in dev.name.bytes().enumerate() {
+                            self.write_u8(dst.wrapping_add(i as u32), b);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if (GOLDFISH_TIMER_BASE..GOLDFISH_TIMER_BASE + 0x1000).contains(&addr) {
+            match addr - GOLDFISH_TIMER_BASE {
+                TIMER_REG_ALARM_HIGH => self.goldfish_alarm_high = val,
+                TIMER_REG_ALARM_LOW => {
+                    let alarm = ((self.goldfish_alarm_high as u64) << 32) | val as u64;
+                    if alarm <= self.goldfish_time_ns {
+                        self.goldfish_alarm_ns = None;
+                        self.goldfish_raise(GOLDFISH_TIMER_IRQ);
+                    } else {
+                        self.goldfish_alarm_ns = Some(alarm);
+                    }
+                }
+                TIMER_REG_CLEAR_INTERRUPT => self.goldfish_lower(GOLDFISH_TIMER_IRQ),
+                _ => {}
+            }
+        }
     }
 
     // ── VRAM access ───────────────────────────────────────────────────
@@ -688,7 +901,7 @@ impl Mmu {
         match cmd {
             GOLDFISH_TTY_CMD_WRITE_BUFFER => {
                 let len = self.goldfish_tty_data_len.min(4096) as usize;
-                let base = self.goldfish_tty_data_ptr;
+                let base = self.kernel_va_to_pa(self.goldfish_tty_data_ptr);
                 for i in 0..len {
                     let b = self.read_u8(base.wrapping_add(i as u32));
                     self.uart_write_byte(b);
@@ -948,6 +1161,9 @@ impl Mmu {
     fn read_periph_u32(&self, addr: u32) -> u32 {
         // Android-specific MMIO devices
         if Self::is_android_periph(addr) {
+            if Self::is_goldfish_core(addr) {
+                return self.read_goldfish_core(addr);
+            }
             // Goldfish GPU - framebuffer info registers
             if addr >= GOLDFISH_FB_BASE && addr < GOLDFISH_FB_BASE + 0x100 {
                 return match addr - GOLDFISH_FB_BASE {
@@ -1237,6 +1453,10 @@ impl Mmu {
             }
             // Android-specific device writes
             if Self::is_android_periph(addr) {
+                if Self::is_goldfish_core(addr) {
+                    self.write_goldfish_core(addr, val);
+                    return;
+                }
                 // Goldfish GPU - enable/disable framebuffer
                 if addr >= GOLDFISH_FB_BASE && addr < GOLDFISH_FB_BASE + 0x100 {
                     match addr - GOLDFISH_FB_BASE {

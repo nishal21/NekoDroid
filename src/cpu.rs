@@ -34,6 +34,9 @@ const MODE_SYS: u32  = 0x1F;
 // Exception vector addresses
 const SWI_VECTOR: u32 = 0x0000_0008;
 
+/// Virtual time per executed instruction (~100 MIPS guest clock).
+const GOLDFISH_NS_PER_INSTR: u64 = 10;
+
 // ── Register aliases ──────────────────────────────────────────────────
 pub const REG_SP: usize = 13; // Stack Pointer
 pub const REG_LR: usize = 14; // Link Register
@@ -82,6 +85,9 @@ pub struct RegisterFile {
     banked_sp_fiq: u32,
     /// Banked R14 for FIQ mode
     banked_lr_fiq: u32,
+    /// R13/R14 shared by User and System modes while another mode is active
+    banked_sp_usr: u32,
+    banked_lr_usr: u32,
     /// Pipeline offset added when reading R15 as an operand.
     /// ARM mode: +4 (so R15 reads as instruction_addr + 8, since advance_pc already added 4)
     /// Thumb mode: +2 (so R15 reads as instruction_addr + 4, since advance_pc already added 2)
@@ -110,12 +116,18 @@ impl RegisterFile {
             banked_lr_irq: 0,
             banked_sp_fiq: 0,
             banked_lr_fiq: 0,
+            banked_sp_usr: 0,
+            banked_lr_usr: 0,
             pipeline_offset: 0,
         }
     }
 
     fn save_banked_sp_lr(&mut self, mode: u32) {
         match mode {
+            MODE_USER | MODE_SYS => {
+                self.banked_sp_usr = self.regs[REG_SP];
+                self.banked_lr_usr = self.regs[REG_LR];
+            }
             MODE_SVC => {
                 self.banked_sp_svc = self.regs[REG_SP];
                 self.banked_lr_svc = self.regs[REG_LR];
@@ -142,6 +154,10 @@ impl RegisterFile {
 
     fn load_banked_sp_lr(&mut self, mode: u32) {
         match mode {
+            MODE_USER | MODE_SYS => {
+                self.regs[REG_SP] = self.banked_sp_usr;
+                self.regs[REG_LR] = self.banked_lr_usr;
+            }
             MODE_SVC => {
                 self.regs[REG_SP] = self.banked_sp_svc;
                 self.regs[REG_LR] = self.banked_lr_svc;
@@ -360,6 +376,27 @@ impl RegisterFile {
         }
     }
 
+    fn in_user_bank(&self) -> bool {
+        matches!(self.cpu_mode(), MODE_USER | MODE_SYS)
+    }
+
+    /// Reads a User-mode register (LDM/STM `^` forms); FIQ r8-r12 banking is not modeled.
+    pub fn read_user(&self, idx: usize) -> u32 {
+        match idx {
+            REG_SP if !self.in_user_bank() => self.banked_sp_usr,
+            REG_LR if !self.in_user_bank() => self.banked_lr_usr,
+            _ => self.read(idx),
+        }
+    }
+
+    pub fn write_user(&mut self, idx: usize, val: u32) {
+        match idx {
+            REG_SP if !self.in_user_bank() => self.banked_sp_usr = val,
+            REG_LR if !self.in_user_bank() => self.banked_lr_usr = val,
+            _ => self.write(idx, val),
+        }
+    }
+
     /// Writes LR in a specific banked mode without switching current CPU mode.
     pub fn set_lr_banked(&mut self, target_mode: u32, addr: u32) {
         if self.cpu_mode() == target_mode {
@@ -375,6 +412,20 @@ impl RegisterFile {
             _ => self.regs[REG_LR] = addr,
         }
     }
+}
+
+/// Result of a short-descriptor translation table walk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemAccess {
+    Fetch,
+    Read,
+    Write,
+}
+
+enum PageWalk {
+    Mapped(u32),
+    TableOutsideRam,
+    Fault { second_level: bool },
 }
 
 // ── The CPU ───────────────────────────────────────────────────────────
@@ -412,6 +463,10 @@ pub struct Cpu {
     /// Times bitfield extract ran (diag).
     pub bitfield_extract_count: u32,
     pub bitfield_last_pc: u32,
+    /// Local exclusive monitor (LDREX/STREX); single core, so armed/disarmed only.
+    pub excl_monitor: Option<u32>,
+    /// Address of the instruction being executed (abort return addresses derive from it).
+    pub instr_addr: u32,
 }
 
 impl Cpu {
@@ -437,6 +492,8 @@ impl Cpu {
             low_pc_cpsr: 0,
             bitfield_extract_count: 0,
             bitfield_last_pc: 0,
+            excl_monitor: None,
+            instr_addr: 0,
         }
     }
 
@@ -462,6 +519,8 @@ impl Cpu {
             low_pc_cpsr: 0,
             bitfield_extract_count: 0,
             bitfield_last_pc: 0,
+            excl_monitor: None,
+            instr_addr: 0,
         }
     }
 
@@ -486,6 +545,8 @@ impl Cpu {
         self.low_pc_cpsr = 0;
         self.bitfield_extract_count = 0;
         self.bitfield_last_pc = 0;
+        self.excl_monitor = None;
+        self.instr_addr = 0;
         // Clear UART output buffer
         self.mmu.clear_uart_buffer();
         // Clear VRAM to black
@@ -580,6 +641,10 @@ impl Cpu {
 
     /// Translates a virtual address to a physical address using CP15 translation tables.
     pub fn translate_address(&mut self, vaddr: u32) -> u32 {
+        self.translate_access(vaddr, MemAccess::Read)
+    }
+
+    fn translate_access(&mut self, vaddr: u32, access: MemAccess) -> u32 {
         // 1. MMU enable bit (SCTLR.M)
         if self.cp15.c1_sctlr & 1 == 0 {
             return vaddr;
@@ -591,71 +656,39 @@ impl Cpu {
             return vaddr;
         }
 
-        // 2. TTBR0 base (short-descriptor, first-level table)
-        let table_base = self.cp15.c2_ttbr0 & 0xFFFF_C000;
-
-        // If TTBR points outside RAM, page-table walks would read zeros and
-        // fault every instruction (seen with goldfish zImage → TTBR=0xffffc000).
-        // Identity-map until the guest installs tables in RAM.
-        if (table_base as usize) >= self.mmu.ram_size() {
-            return vaddr;
-        }
-
-        // 3. First-level index from VA[31:20]
-        let table_index = vaddr >> 20;
-
-        // 4. Descriptor address in first-level table
-        let desc_addr = table_base | (table_index << 2);
-
-        // 5. Read descriptor from physical memory (bypass translation)
-        let descriptor = self.mmu.read_u32(desc_addr);
-
-        // 6. Descriptor type
-        let desc_type = descriptor & 0b11;
-
-        if desc_type == 0b10 {
-            // Section mapping (1 MB): PA = descriptor[31:20] : VA[19:0]
-            let phys_base = descriptor & 0xFFF0_0000;
-            let offset = vaddr & 0x000F_FFFF;
-            return phys_base | offset;
-        } else if desc_type == 0b01 {
-            // Coarse Page Table mapping (Level 2 walk for 4KB pages)
-            let l2_base = descriptor & 0xFFFF_FC00;
-            if (l2_base as usize) >= self.mmu.ram_size() {
-                return vaddr;
+        match self.walk_short_descriptor(vaddr) {
+            PageWalk::Mapped(pa) => pa,
+            // TTBR outside RAM (goldfish zImage sets 0xffffc000 before real tables): identity.
+            PageWalk::TableOutsideRam => vaddr,
+            PageWalk::Fault { second_level } => {
+                // Early-boot soft identity for in-RAM VAs while tables are incomplete.
+                // Once the kernel runs from its virtual mapping, faults must be real
+                // so demand paging and copy_from_user fixups work.
+                let early_boot = self.instr_addr < 0xC000_0000 && self.regs.cpu_mode() != MODE_USER;
+                if early_boot && (vaddr as usize) < self.mmu.ram_size() {
+                    return vaddr;
+                }
+                let status = if second_level { 0x7 } else { 0x5 };
+                match access {
+                    MemAccess::Fetch => {
+                        self.cp15.c5_ifsr = status;
+                        self.cp15.c6_ifar = vaddr;
+                        let ret = self.instr_addr.wrapping_add(4);
+                        self.trigger_exception("Prefetch Abort", MODE_ABT, 0x0C, ret);
+                    }
+                    MemAccess::Read | MemAccess::Write => {
+                        let wnr = if access == MemAccess::Write { 1 << 11 } else { 0 };
+                        self.record_data_abort(vaddr, status | wnr);
+                        let ret = self.instr_addr.wrapping_add(8);
+                        self.trigger_exception("Data Abort", MODE_ABT, 0x10, ret);
+                    }
+                }
+                vaddr
             }
-            let l2_index = (vaddr >> 12) & 0xFF;
-            let l2_desc_addr = l2_base | (l2_index << 2);
-            let l2_desc = self.mmu.read_u32(l2_desc_addr);
-
-            if (l2_desc & 0b11) == 0b10 {
-                let phys_base = l2_desc & 0xFFFF_F000;
-                let offset = vaddr & 0x0000_0FFF;
-                return phys_base | offset;
-            }
-
-            // Soft identity for in-RAM VAs when L2 is incomplete (early boot).
-            if (vaddr as usize) < self.mmu.ram_size() {
-                return vaddr;
-            }
-
-            self.record_data_abort(vaddr);
-            self.trigger_exception("Data Abort", MODE_ABT, 0x10, 8);
-            return vaddr;
-        } else {
-            // Faulting L1: identity-map RAM VAs during early boot instead of
-            // wedging on the abort vector with empty tables.
-            if (vaddr as usize) < self.mmu.ram_size() {
-                return vaddr;
-            }
-
-            self.record_data_abort(vaddr);
-            self.trigger_exception("Data Abort", MODE_ABT, 0x10, 8);
-            return vaddr;
         }
     }
 
-    fn record_data_abort(&mut self, vaddr: u32) {
+    fn record_data_abort(&mut self, vaddr: u32, fault_status: u32) {
         self.abort_count = self.abort_count.wrapping_add(1);
         if self.abort_count == 1 {
             self.last_abort_vaddr = vaddr;
@@ -664,7 +697,7 @@ impl Cpu {
             self.last_abort_pc = self.regs.pc();
         }
         // CP15 fault status (short-descriptor DFSR/DFAR) for guests that read them
-        self.cp15.c5_dfsr = 0x5; // translation fault section
+        self.cp15.c5_dfsr = fault_status;
         self.cp15.c6_dfar = vaddr;
     }
 
@@ -677,7 +710,7 @@ impl Cpu {
     }
 
     pub fn write_mem_u8(&mut self, vaddr: u32, val: u8) {
-        let paddr = self.translate_address(vaddr);
+        let paddr = self.translate_access(vaddr, MemAccess::Write);
         if self.exception_raised {
             return;
         }
@@ -693,7 +726,7 @@ impl Cpu {
     }
 
     pub fn write_mem_u16(&mut self, vaddr: u32, val: u16) {
-        let paddr = self.translate_address(vaddr);
+        let paddr = self.translate_access(vaddr, MemAccess::Write);
         if self.exception_raised {
             return;
         }
@@ -709,7 +742,7 @@ impl Cpu {
     }
 
     pub fn write_mem_u32(&mut self, vaddr: u32, val: u32) {
-        let paddr = self.translate_address(vaddr);
+        let paddr = self.translate_access(vaddr, MemAccess::Write);
         if self.exception_raised {
             return;
         }
@@ -719,10 +752,15 @@ impl Cpu {
     /// Fetches the next instruction word from memory at the current PC.
     pub fn fetch(&mut self) -> u32 {
         let pc = self.regs.pc();
+        self.instr_addr = pc;
+        let paddr = self.translate_access(pc, MemAccess::Fetch);
+        if self.exception_raised {
+            return 0;
+        }
         if self.regs.is_thumb() {
-            self.read_mem_u16(pc) as u32
+            self.mmu.read_u16(paddr) as u32
         } else {
-            self.read_mem_u32(pc)
+            self.mmu.read_u32(paddr)
         }
     }
 
@@ -994,30 +1032,51 @@ impl Cpu {
         if self.cp15.c1_sctlr & 1 == 0 {
             return vaddr;
         }
+        match self.walk_short_descriptor(vaddr) {
+            PageWalk::Mapped(pa) => pa,
+            PageWalk::TableOutsideRam | PageWalk::Fault { .. } => vaddr,
+        }
+    }
 
-        let table_base = self.cp15.c2_ttbr0 & 0xFFFF_C000;
-        let table_index = vaddr >> 20;
-        let desc_addr = table_base | (table_index << 2);
-        let descriptor = self.mmu.read_u32(desc_addr);
+    /// ARMv7 short-descriptor walk (TTBCR.N split, sections, supersections,
+    /// large and small pages incl. the XN small-page encoding). No permission checks.
+    fn walk_short_descriptor(&self, vaddr: u32) -> PageWalk {
+        let n = self.cp15.c2_ttbcr & 0x7;
+        let use_ttbr1 = n != 0 && (vaddr >> (32 - n)) != 0;
+        let (table_base, l1_index) = if use_ttbr1 {
+            (self.cp15.c2_ttbr1 & 0xFFFF_C000, vaddr >> 20)
+        } else {
+            let base_mask = !((1u32 << (14 - n)) - 1);
+            let index_mask = (1u32 << (12 - n)) - 1;
+            (self.cp15.c2_ttbr0 & base_mask, (vaddr >> 20) & index_mask)
+        };
+        if (table_base as usize) >= self.mmu.ram_size() {
+            return PageWalk::TableOutsideRam;
+        }
 
-        match descriptor & 0b11 {
+        let l1 = self.mmu.read_u32(table_base | (l1_index << 2));
+        match l1 & 0b11 {
             0b10 => {
-                let phys_base = descriptor & 0xFFF0_0000;
-                phys_base | (vaddr & 0x000F_FFFF)
-            }
-            0b01 => {
-                let l2_base = descriptor & 0xFFFF_FC00;
-                let l2_index = (vaddr >> 12) & 0xFF;
-                let l2_desc_addr = l2_base | (l2_index << 2);
-                let l2_desc = self.mmu.read_u32(l2_desc_addr);
-                if (l2_desc & 0b11) == 0b10 {
-                    let phys_base = l2_desc & 0xFFFF_F000;
-                    phys_base | (vaddr & 0x0000_0FFF)
+                if l1 & (1 << 18) != 0 {
+                    // Supersection (16 MB); extended PA bits [39:32] ignored.
+                    PageWalk::Mapped((l1 & 0xFF00_0000) | (vaddr & 0x00FF_FFFF))
                 } else {
-                    vaddr
+                    PageWalk::Mapped((l1 & 0xFFF0_0000) | (vaddr & 0x000F_FFFF))
                 }
             }
-            _ => vaddr,
+            0b01 => {
+                let l2_base = l1 & 0xFFFF_FC00;
+                if (l2_base as usize) >= self.mmu.ram_size() {
+                    return PageWalk::TableOutsideRam;
+                }
+                let l2 = self.mmu.read_u32(l2_base | (((vaddr >> 12) & 0xFF) << 2));
+                match l2 & 0b11 {
+                    0b00 => PageWalk::Fault { second_level: true },
+                    0b01 => PageWalk::Mapped((l2 & 0xFFFF_0000) | (vaddr & 0x0000_FFFF)),
+                    _ => PageWalk::Mapped((l2 & 0xFFFF_F000) | (vaddr & 0x0000_0FFF)),
+                }
+            }
+            _ => PageWalk::Fault { second_level: false },
         }
     }
 
@@ -1029,14 +1088,13 @@ impl Cpu {
     }
 
     /// Triggers a hardware exception, switching modes and jumping to the vector table.
-    pub fn trigger_exception(&mut self, exception_type: &str, target_mode: u32, vector_offset: u32, pc_adjustment: u32) {
+    pub fn trigger_exception(&mut self, exception_type: &str, target_mode: u32, vector_offset: u32, return_addr: u32) {
         let cpsr = self.regs.cpsr();
 
         // 1. Save CPSR to target mode SPSR
         self.regs.set_spsr(target_mode, cpsr);
 
         // 2. Save return address into target mode LR bank
-        let return_addr = self.regs.read(REG_PC).wrapping_sub(pc_adjustment);
         self.regs.set_lr_banked(target_mode, return_addr);
 
         // 3. Change mode, disable IRQ, optionally disable FIQ, force ARM state
@@ -1056,6 +1114,7 @@ impl Cpu {
         let vector = vector_base + vector_offset;
         self.regs.set_pc(vector);
         self.exception_raised = true;
+        self.excl_monitor = None;
 
         #[cfg(not(test))]
         {
@@ -1063,8 +1122,9 @@ impl Cpu {
         }
     }
 
-    /// Advances SP804 Timer1 by one CPU step.
+    /// Advances SP804 Timer1 and the goldfish virtual clock by one CPU step.
     fn tick_sp804_timer(&mut self) {
+        self.mmu.advance_goldfish_clock(GOLDFISH_NS_PER_INSTR);
         // Timer1Control bit 7: Enable
         if (self.mmu.timer1_ctrl & 0x80) != 0 {
             let (new_val, underflow) = self.mmu.timer1_value.overflowing_sub(1);
@@ -1098,10 +1158,11 @@ impl Cpu {
         }
 
         // Check for pending hardware IRQ before executing next instruction.
-        if self.mmu.irq_pending {
+        if self.mmu.irq_line() {
             let cpsr = self.regs.cpsr();
             if (cpsr & 0x80) == 0 {
-                self.trigger_exception("IRQ", MODE_IRQ, 0x18, 4);
+                let ret = self.regs.pc().wrapping_add(4);
+                self.trigger_exception("IRQ", MODE_IRQ, 0x18, ret);
                 self.tick_sp804_timer();
                 return true;
             }
@@ -1237,6 +1298,11 @@ impl Cpu {
     }
 
     fn decode_and_execute(&mut self, instr: u32, pc_at_fetch: u32) {
+        if (instr >> 28) == 0xF {
+            self.execute_unconditional(instr, pc_at_fetch);
+            return;
+        }
+
         // Top-level decode using bits [27:25]
         let bits_27_25 = (instr >> 25) & 0b111;
 
@@ -1267,6 +1333,14 @@ impl Cpu {
                 else if (instr & 0x0FFF_FFF0) == 0x012F_FF10 {
                     self.execute_branch_exchange(instr);
                 }
+                // LDREX/STREX{,B,H,D}: cond 0001 1 sz L Rn Rt 1111 1001 Rt2
+                else if (instr & 0x0F80_00F0) == 0x0180_0090 {
+                    self.execute_exclusive(instr);
+                }
+                // SWP/SWPB: cond 0001 0B00 Rn Rt 0000 1001 Rt2
+                else if (instr & 0x0FB0_0FF0) == 0x0100_0090 {
+                    self.execute_swap(instr);
+                }
                 // Check for Halfword/Signed transfers: bit[7]=1, bit[4]=1 (not multiply)
                 else if (instr & 0x90) == 0x90 && (instr & 0x0E000000) == 0 {
                     // Extra load/stores: LDRH, STRH, LDRSB, LDRSH
@@ -1278,41 +1352,15 @@ impl Cpu {
             }
             // 001 = Data Processing (immediate)
             0b001 => self.execute_data_processing(instr),
-            // 010 = Load/Store (immediate offset) OR ARMv7 barriers / CLREX (cond=1111)
-            0b010 => {
-                // CLREX / DMB / DSB / ISB live in the unconditional 0101_0111 space.
-                if (instr >> 28) == 0xF && ((instr >> 20) & 0xFF) == 0x57 {
-                    // Treat as NOP (no exclusive monitor / no caches to sync).
+            // 010 = Load/Store (immediate offset)
+            0b010 => self.execute_single_data_transfer(instr),
+            // 011 = Load/Store (register offset) OR ARMv7 bit-field ops
+            // bit4=1 here is never LDR/STR in ARMv6+: it is the media instruction space.
+            0b011 => {
+                if (instr >> 4) & 1 == 1 {
+                    self.execute_media(instr, pc_at_fetch);
                 } else {
                     self.execute_single_data_transfer(instr);
-                }
-            },
-            // 011 = Load/Store (register offset) OR ARMv7 bit-field ops
-            0b011 => {
-                // Media / bit4=1 space: extend, bitfield, else LDR/STR fallthrough.
-                let op27_20 = (instr >> 20) & 0xFF;
-                // UXTB/UXTH/SXTB/SXTH: 01101xx0/1 1111 Rd rot 000111 Rm
-                if (op27_20 == 0x6E || op27_20 == 0x6F || op27_20 == 0x6A || op27_20 == 0x6B)
-                    && ((instr >> 16) & 0xF) == 0xF
-                    && (instr & 0x0FF0) == 0x0070
-                {
-                    self.execute_extend(instr);
-                } else {
-                    // UBFX/SBFX/BFI alias register-shifted LDR/STR. Arm after banner
-                    // (decompressor relocates; false positives break putstr if armed early).
-                    let op27_21 = (instr >> 21) & 0x7F;
-                    let bitfields_live = !self.mmu.uart_lines.is_empty()
-                        || self.mmu.uart_buffer().contains("Uncompressing Linux...");
-                    if bitfields_live
-                        && (op27_21 == 0x3F || op27_21 == 0x3D)
-                        && (instr & 0x70) == 0x50
-                    {
-                        self.execute_bitfield_extract(instr);
-                    } else if bitfields_live && (instr & 0x0FE0_0070) == 0x07C0_0010 {
-                        self.execute_bitfield_insert(instr);
-                    } else {
-                        self.execute_single_data_transfer(instr);
-                    }
                 }
             }
             // 100 = Load/Store Multiple (LDM / STM)
@@ -1547,8 +1595,29 @@ impl Cpu {
                     self.regs.write(rd, (imm16 << 16) | low);
                     return;
                 }
+                // MSR CPSR/SPSR, #imm (TEQ/CMN slots with S=0). Mask 0 = NOP/YIELD/WFE/WFI/SEV.
+                0x9 | 0xB => {
+                    let field_mask = (instr >> 16) & 0xF;
+                    if field_mask != 0 {
+                        let rotate = ((instr >> 8) & 0xF) * 2;
+                        let imm = (instr & 0xFF).rotate_right(rotate);
+                        self.apply_msr(opcode == 0xB, field_mask, imm);
+                    }
+                    return;
+                }
                 _ => {}
             }
+        }
+
+        // Exception return (SUBS PC, LR, #4 / MOVS PC, LR): result to PC, then CPSR ← SPSR.
+        if set_flags && rd == REG_PC && !(0x8..=0xB).contains(&opcode) {
+            let mode = self.regs.cpu_mode();
+            self.execute_data_processing(instr & !(1 << 20));
+            if mode != MODE_USER && mode != MODE_SYS {
+                let spsr = self.regs.spsr(mode);
+                self.regs.set_cpsr(spsr);
+            }
+            return;
         }
 
         // Compute operand2
@@ -1632,7 +1701,7 @@ impl Cpu {
                 if set_flags {
                     self.regs.update_nz(result);
                     self.regs.set_flag_c(o1 || o2);
-                    let wide = rn_val as i64 + op2 as i64 + c as i64;
+                    let wide = rn_val as i32 as i64 + op2 as i32 as i64 + c as i64;
                     self.regs.set_flag_v(wide != result as i32 as i64);
                 }
             }
@@ -1646,7 +1715,7 @@ impl Cpu {
                     let (r1, b1) = rn_val.overflowing_sub(op2);
                     let (_r2, b2) = r1.overflowing_sub(1 - c);
                     self.regs.set_flag_c(!(b1 || b2));
-                    let wide = rn_val as i64 - op2 as i64 - (1 - c) as i64;
+                    let wide = rn_val as i32 as i64 - op2 as i32 as i64 - (1 - c) as i64;
                     self.regs.set_flag_v(wide != result as i32 as i64);
                 }
             }
@@ -1660,7 +1729,7 @@ impl Cpu {
                     let (r1, b1) = op2.overflowing_sub(rn_val);
                     let (_r2, b2) = r1.overflowing_sub(1 - c);
                     self.regs.set_flag_c(!(b1 || b2));
-                    let wide = op2 as i64 - rn_val as i64 - (1 - c) as i64;
+                    let wide = op2 as i32 as i64 - rn_val as i32 as i64 - (1 - c) as i64;
                     self.regs.set_flag_v(wide != result as i32 as i64);
                 }
             }
@@ -1750,7 +1819,10 @@ impl Cpu {
         let field_mask = (instr >> 16) & 0xF;
         let rm = (instr & 0xF) as usize;
         let src = self.regs.read(rm);
+        self.apply_msr(use_spsr, field_mask, src);
+    }
 
+    fn apply_msr(&mut self, use_spsr: bool, field_mask: u32, src: u32) {
         let mut mask = 0u32;
         if (field_mask & 0x1) != 0 { mask |= 0x0000_00FF; } // c
         if (field_mask & 0x2) != 0 { mask |= 0x0000_FF00; } // x
@@ -1762,6 +1834,9 @@ impl Cpu {
             let updated = (current & !mask) | (src & mask);
             self.regs.set_spsr(self.regs.cpu_mode(), updated);
         } else {
+            if self.regs.cpu_mode() == MODE_USER {
+                mask &= 0xFF00_0000;
+            }
             let current = self.regs.cpsr();
             let updated = (current & !mask) | (src & mask);
             self.regs.set_cpsr(updated);
@@ -1775,21 +1850,155 @@ impl Cpu {
         self.regs.write(rd, val.leading_zeros());
     }
 
-    /// UXTB / UXTH / SXTB / SXTH — extract byte/halfword with optional rotate.
-    fn execute_extend(&mut self, instr: u32) {
+    /// ARMv6/v7 media space (cond 011x xxxx .... ...1): ARM ARM table A5-16.
+    fn execute_media(&mut self, instr: u32, pc: u32) {
+        let op1 = (instr >> 20) & 0x1F;
+        let op2 = (instr >> 5) & 0x7;
+        match op1 {
+            0b01000..=0b01111 => self.execute_pack_sat_reverse(instr, op1, op2, pc),
+            0b10000..=0b10111 => self.execute_signed_multiply(instr, pc),
+            0b11000 if op2 == 0 => self.execute_usad8(instr),
+            0b11010 | 0b11011 | 0b11110 | 0b11111 if op2 & 0b011 == 0b010 => {
+                self.execute_bitfield_extract(instr)
+            }
+            0b11100 | 0b11101 if op2 & 0b011 == 0 => self.execute_bitfield_insert(instr),
+            _ => self.log_unimplemented("media", instr, pc),
+        }
+    }
+
+    /// Immediate shift used by PKH / SSAT / USAT (sh=1 → ASR, imm 0 meaning 32).
+    fn media_shift(val: u32, asr: bool, imm5: u32) -> u32 {
+        if asr {
+            let amt = if imm5 == 0 { 31 } else { imm5 };
+            ((val as i32) >> amt) as u32
+        } else {
+            val << imm5
+        }
+    }
+
+    fn set_q_flag(&mut self) {
+        let cpsr = self.regs.cpsr();
+        self.regs.set_cpsr(cpsr | (1 << 27));
+    }
+
+    /// Packing, extend (+accumulate), saturate and byte-reverse group (op1 = 01xxx).
+    fn execute_pack_sat_reverse(&mut self, instr: u32, op1: u32, op2: u32, pc: u32) {
         let rd = ((instr >> 12) & 0xF) as usize;
+        let rn = ((instr >> 16) & 0xF) as usize;
         let rm = (instr & 0xF) as usize;
-        let rotate = ((instr >> 10) & 0x3) * 8;
-        let op = (instr >> 20) & 0xFF;
-        let rotated = self.regs.read(rm).rotate_right(rotate);
-        let val = match op {
-            0x6E => rotated & 0xFF,                                    // UXTB
-            0x6F => rotated & 0xFFFF,                                  // UXTH
-            0x6A => (rotated as u8 as i8 as i32 as u32),               // SXTB
-            0x6B => (rotated as u16 as i16 as i32 as u32),             // SXTH
-            _ => rotated,
+        let imm5 = (instr >> 7) & 0x1F;
+        let asr = (instr >> 6) & 1 == 1;
+        let rm_val = self.regs.read(rm);
+        let rotated = rm_val.rotate_right(((instr >> 10) & 0x3) * 8);
+        let acc = if rn == REG_PC { 0 } else { self.regs.read(rn) };
+
+        // SSAT / USAT take op1 bit 0 as part of the saturate width.
+        if op2 & 1 == 0 && matches!(op1, 0b01010 | 0b01011 | 0b01110 | 0b01111) {
+            let operand = Self::media_shift(rm_val, asr, imm5) as i32 as i64;
+            let unsigned = op1 & 0b00100 != 0;
+            let sat = (instr >> 16) & 0x1F;
+            let (lo, hi) = if unsigned {
+                (0i64, (1i64 << sat) - 1)
+            } else {
+                (-(1i64 << sat), (1i64 << sat) - 1)
+            };
+            let clamped = operand.clamp(lo, hi);
+            if clamped != operand {
+                self.set_q_flag();
+            }
+            self.regs.write(rd, clamped as i32 as u32);
+            return;
+        }
+
+        let result = match (op1, op2) {
+            (0b01000, 0b000 | 0b010 | 0b100 | 0b110) => {
+                let rn_val = self.regs.read(rn);
+                let shifted = Self::media_shift(rm_val, asr, imm5);
+                if asr {
+                    (rn_val & 0xFFFF_0000) | (shifted & 0xFFFF) // PKHTB
+                } else {
+                    (shifted & 0xFFFF_0000) | (rn_val & 0xFFFF) // PKHBT
+                }
+            }
+            (0b01000, 0b011) | (0b01100, 0b011) => {
+                // SXTAB16 / UXTAB16: bytes 0 and 2 widened to halfwords, added per lane.
+                let widen = |b: u32| if op1 == 0b01000 { b as u8 as i8 as i16 as u16 as u32 } else { b & 0xFF };
+                let lo = (acc & 0xFFFF).wrapping_add(widen(rotated)) & 0xFFFF;
+                let hi = (acc >> 16).wrapping_add(widen(rotated >> 16)) & 0xFFFF;
+                (hi << 16) | lo
+            }
+            (0b01010, 0b011) => acc.wrapping_add(rotated as u8 as i8 as i32 as u32), // SXTAB/SXTB
+            (0b01011, 0b011) => acc.wrapping_add(rotated as u16 as i16 as i32 as u32), // SXTAH/SXTH
+            (0b01110, 0b011) => acc.wrapping_add(rotated & 0xFF), // UXTAB/UXTB
+            (0b01111, 0b011) => acc.wrapping_add(rotated & 0xFFFF), // UXTAH/UXTH
+            (0b01011, 0b001) => rm_val.swap_bytes(), // REV
+            (0b01011, 0b101) => ((rm_val & 0x00FF_00FF) << 8) | ((rm_val & 0xFF00_FF00) >> 8), // REV16
+            (0b01111, 0b001) => rm_val.reverse_bits(), // RBIT
+            (0b01111, 0b101) => (rm_val as u16).swap_bytes() as i16 as i32 as u32, // REVSH
+            _ => {
+                self.log_unimplemented("media pack/sat", instr, pc);
+                return;
+            }
         };
-        self.regs.write(rd, val);
+        self.regs.write(rd, result);
+    }
+
+    /// Signed multiplies (op1 = 10xxx): SMLAD/SMUAD/SMLSD/SMUSD, SMMLA/SMMUL/SMMLS, SDIV/UDIV.
+    fn execute_signed_multiply(&mut self, instr: u32, pc: u32) {
+        let op1 = (instr >> 20) & 0x7;
+        let op2 = (instr >> 5) & 0x7;
+        let rd = ((instr >> 16) & 0xF) as usize;
+        let ra = ((instr >> 12) & 0xF) as usize;
+        let rm_val = self.regs.read(((instr >> 8) & 0xF) as usize);
+        let rn_val = self.regs.read((instr & 0xF) as usize);
+        let swap = op2 & 1 == 1;
+        let result = match (op1, op2 >> 1) {
+            (0b000, 0b00) | (0b000, 0b01) => {
+                let m = if swap { rm_val.rotate_right(16) } else { rm_val };
+                let p_lo = (rn_val as i16 as i64) * (m as i16 as i64);
+                let p_hi = ((rn_val >> 16) as i16 as i64) * ((m >> 16) as i16 as i64);
+                let dual = if op2 >> 1 == 0 { p_lo + p_hi } else { p_lo - p_hi };
+                let total = if ra == REG_PC { dual } else { dual + self.regs.read(ra) as i32 as i64 };
+                if total != total as i32 as i64 {
+                    self.set_q_flag();
+                }
+                total as u32
+            }
+            (0b001, 0b00) => {
+                let (n, m) = (rn_val as i32, rm_val as i32);
+                if m == 0 { 0 } else { n.wrapping_div(m) as u32 } // SDIV
+            }
+            (0b011, 0b00) => rn_val.checked_div(rm_val).unwrap_or(0), // UDIV
+            (0b101, 0b00) | (0b101, 0b11) => {
+                let product = (rn_val as i32 as i64) * (rm_val as i32 as i64);
+                let acc = if ra == REG_PC { 0 } else { (self.regs.read(ra) as i32 as i64) << 32 };
+                let mut val = if op2 >> 1 == 0 { acc.wrapping_add(product) } else { acc.wrapping_sub(product) };
+                if swap {
+                    val = val.wrapping_add(0x8000_0000); // R bit: round
+                }
+                (val >> 32) as u32
+            }
+            _ => {
+                self.log_unimplemented("signed multiply", instr, pc);
+                return;
+            }
+        };
+        self.regs.write(rd, result);
+    }
+
+    /// USAD8 / USADA8 — sum of absolute byte differences.
+    fn execute_usad8(&mut self, instr: u32) {
+        let rd = ((instr >> 16) & 0xF) as usize;
+        let ra = ((instr >> 12) & 0xF) as usize;
+        let rm_val = self.regs.read(((instr >> 8) & 0xF) as usize);
+        let rn_val = self.regs.read((instr & 0xF) as usize);
+        let mut sum = if ra == REG_PC { 0 } else { self.regs.read(ra) };
+        for i in 0..4 {
+            let a = (rn_val >> (i * 8)) & 0xFF;
+            let b = (rm_val >> (i * 8)) & 0xFF;
+            sum = sum.wrapping_add(a.abs_diff(b));
+        }
+        self.regs.write(rd, sum);
     }
 
     /// UBFX / SBFX — unsigned/signed bitfield extract (ARMv7).
@@ -1937,20 +2146,31 @@ impl Cpu {
                 self.regs.cpsr = cpsr;
             }
         } else {
-            // Short multiply: MUL / MLA
-            let accumulate = (instr >> 21) & 1 == 1;
+            // bits 23-21: 000 MUL, 001 MLA, 010 UMAAL (v6), 011 MLS (v6T2)
+            let op = (instr >> 21) & 0b111;
             let rd = ((instr >> 16) & 0xF) as usize;
             let rn = ((instr >> 12) & 0xF) as usize;
 
-            let result = if accumulate {
-                let rn_val = self.regs.read(rn);
-                rm_val.wrapping_mul(rs_val).wrapping_add(rn_val)
-            } else {
-                rm_val.wrapping_mul(rs_val)
+            if op == 0b010 {
+                // UMAAL RdLo, RdHi, Rm, Rs: RdHi:RdLo = Rm*Rs + RdHi + RdLo
+                let (rd_hi, rd_lo) = (rd, rn);
+                let result = (rm_val as u64) * (rs_val as u64)
+                    + self.regs.read(rd_hi) as u64
+                    + self.regs.read(rd_lo) as u64;
+                self.regs.write(rd_lo, result as u32);
+                self.regs.write(rd_hi, (result >> 32) as u32);
+                return;
+            }
+
+            let product = rm_val.wrapping_mul(rs_val);
+            let result = match op {
+                0b001 => product.wrapping_add(self.regs.read(rn)),
+                0b011 => self.regs.read(rn).wrapping_sub(product),
+                _ => product,
             };
 
             self.regs.write(rd, result);
-            if set_flags {
+            if set_flags && op != 0b011 {
                 self.regs.update_nz(result);
             }
         }
@@ -2047,6 +2267,38 @@ impl Cpu {
 
         let addr = if pre_index { addr_offset } else { base };
 
+        // L=0 with S=1 is the doubleword space: SH=10 LDRD, SH=11 STRD (Rt even, Rt+1).
+        if !load && is_signed {
+            let rt2 = (rd + 1) & 0xF;
+            if is_half {
+                let lo = self.regs.read(rd);
+                let hi = self.regs.read(rt2);
+                self.write_mem_u32(addr, lo);
+                if self.exception_raised {
+                    return;
+                }
+                self.write_mem_u32(addr.wrapping_add(4), hi);
+                if self.exception_raised {
+                    return;
+                }
+            } else {
+                let lo = self.read_mem_u32(addr);
+                if self.exception_raised {
+                    return;
+                }
+                let hi = self.read_mem_u32(addr.wrapping_add(4));
+                if self.exception_raised {
+                    return;
+                }
+                self.regs.write(rd, lo);
+                self.regs.write(rt2, hi);
+            }
+            if write_back || !pre_index {
+                self.regs.write(rn, addr_offset);
+            }
+            return;
+        }
+
         if load {
             let val = if is_signed && is_half {
                 // LDRSH: load signed halfword, sign-extend to 32 bits
@@ -2060,16 +2312,179 @@ impl Cpu {
                 // LDRH: load unsigned halfword, zero-extend
                 self.read_mem_u16(addr) as u32
             };
+            if self.exception_raised {
+                return;
+            }
             self.regs.write(rd, val);
         } else {
             // STRH: store halfword
             let val = self.regs.read(rd);
             self.write_mem_u16(addr, val as u16);
+            if self.exception_raised {
+                return;
+            }
         }
 
         // Write-back or post-index
         if write_back || !pre_index {
             self.regs.write(rn, addr_offset);
+        }
+    }
+
+    /// cond == 1111: the ARMv5+ unconditional space. Never run these as conditional ops.
+    fn execute_unconditional(&mut self, instr: u32, pc_at_fetch: u32) {
+        // BLX (immediate): 1111 101H imm24 — branch, link, switch to Thumb.
+        if (instr & 0x0E00_0000) == 0x0A00_0000 {
+            let imm24 = instr & 0x00FF_FFFF;
+            let offset = ((imm24 << 8) as i32 >> 6) as u32;
+            let h = (instr >> 23) & 0b10;
+            let target = pc_at_fetch.wrapping_add(8).wrapping_add(offset).wrapping_add(h);
+            self.regs.set_lr(pc_at_fetch.wrapping_add(4));
+            self.regs.set_cpsr(self.regs.cpsr() | (1 << 5));
+            self.regs.set_pc(target);
+            return;
+        }
+        // CPS: 1111 0001 0000 imod M 0 ... A I F 0 mode
+        if (instr & 0x0FF1_0020) == 0x0100_0000 {
+            if self.regs.cpu_mode() == MODE_USER {
+                return;
+            }
+            let imod = (instr >> 18) & 0b11;
+            let change_mode = (instr >> 17) & 1 == 1;
+            let aif = instr & 0x1C0;
+            let mut cpsr = self.regs.cpsr();
+            match imod {
+                0b10 => cpsr &= !aif,
+                0b11 => cpsr |= aif,
+                _ => {}
+            }
+            if change_mode {
+                cpsr = (cpsr & !CPSR_MODE_MASK) | (instr & CPSR_MODE_MASK);
+            }
+            self.regs.set_cpsr(cpsr);
+            return;
+        }
+        // SETEND: big-endian data is not modeled.
+        if (instr & 0x0FFF_FDFF) == 0x0101_0000 {
+            return;
+        }
+        // CLREX / DSB / DMB / ISB: 1111 0101 0111 ...
+        if ((instr >> 20) & 0xFF) == 0x57 {
+            if (instr >> 4) & 0xF == 0b0001 {
+                self.excl_monitor = None;
+            }
+            return;
+        }
+        // PLD / PLDW / PLI (immediate and register): cache hints, no effect here.
+        if (instr & 0x0C00_0000) == 0x0400_0000 && ((instr >> 20) & 0b11) == 0b01 {
+            return;
+        }
+        // MCR2/MRC2/LDC2/STC2/CDP2, SRS/RFE: not used by our guests yet.
+        self.log_unimplemented("unconditional", instr, pc_at_fetch);
+    }
+
+    /// LDREX/STREX and the B/H/D variants. bits 22-21: 00 word, 01 dword, 10 byte, 11 half.
+    fn execute_exclusive(&mut self, instr: u32) {
+        let load = (instr >> 20) & 1 == 1;
+        let size = (instr >> 21) & 0b11;
+        let rn = ((instr >> 16) & 0xF) as usize;
+        let rd = ((instr >> 12) & 0xF) as usize;
+        let addr = self.regs.read(rn);
+
+        if load {
+            match size {
+                0b00 => {
+                    let v = self.read_mem_u32(addr);
+                    if self.exception_raised {
+                        return;
+                    }
+                    self.regs.write(rd, v);
+                }
+                0b01 => {
+                    let lo = self.read_mem_u32(addr);
+                    if self.exception_raised {
+                        return;
+                    }
+                    let hi = self.read_mem_u32(addr.wrapping_add(4));
+                    if self.exception_raised {
+                        return;
+                    }
+                    self.regs.write(rd, lo);
+                    self.regs.write((rd + 1) & 0xF, hi);
+                }
+                0b10 => {
+                    let v = self.read_mem_u8(addr) as u32;
+                    if self.exception_raised {
+                        return;
+                    }
+                    self.regs.write(rd, v);
+                }
+                _ => {
+                    let v = self.read_mem_u16(addr) as u32;
+                    if self.exception_raised {
+                        return;
+                    }
+                    self.regs.write(rd, v);
+                }
+            }
+            self.excl_monitor = Some(addr);
+            return;
+        }
+
+        // Store: Rd receives status (0 = stored), Rt is bits [3:0].
+        let rt = (instr & 0xF) as usize;
+        if self.excl_monitor.is_none() {
+            self.regs.write(rd, 1);
+            return;
+        }
+        let val = self.regs.read(rt);
+        match size {
+            0b00 => self.write_mem_u32(addr, val),
+            0b01 => {
+                let hi = self.regs.read((rt + 1) & 0xF);
+                self.write_mem_u32(addr, val);
+                if !self.exception_raised {
+                    self.write_mem_u32(addr.wrapping_add(4), hi);
+                }
+            }
+            0b10 => self.write_mem_u8(addr, val as u8),
+            _ => self.write_mem_u16(addr, val as u16),
+        }
+        if self.exception_raised {
+            return;
+        }
+        self.excl_monitor = None;
+        self.regs.write(rd, 0);
+    }
+
+    /// SWP/SWPB: atomic load of [Rn] into Rt while storing Rt2.
+    fn execute_swap(&mut self, instr: u32) {
+        let byte = (instr >> 22) & 1 == 1;
+        let rn = ((instr >> 16) & 0xF) as usize;
+        let rt = ((instr >> 12) & 0xF) as usize;
+        let rt2 = (instr & 0xF) as usize;
+        let addr = self.regs.read(rn);
+        let new_val = self.regs.read(rt2);
+        if byte {
+            let old = self.read_mem_u8(addr) as u32;
+            if self.exception_raised {
+                return;
+            }
+            self.write_mem_u8(addr, new_val as u8);
+            if self.exception_raised {
+                return;
+            }
+            self.regs.write(rt, old);
+        } else {
+            let old = self.read_mem_u32(addr);
+            if self.exception_raised {
+                return;
+            }
+            self.write_mem_u32(addr, new_val);
+            if self.exception_raised {
+                return;
+            }
+            self.regs.write(rt, old);
         }
     }
 
@@ -2130,7 +2545,8 @@ impl Cpu {
             }
         }
 
-        self.trigger_exception("SWI", MODE_SVC, 0x08, 4);
+        let ret = self.instr_addr.wrapping_add(if self.regs.is_thumb() { 2 } else { 4 });
+        self.trigger_exception("SWI", MODE_SVC, 0x08, ret);
     }
 
     // ── High-Level Emulation (HLE) BIOS ──────────────────────────────
@@ -2176,12 +2592,10 @@ impl Cpu {
         }
 
         // Exception return (simulate MOVS PC, LR)
-        // 1. Restore CPSR from SPSR_svc
+        // LR_svc must be read before the mode switch swaps in the User bank.
+        let return_pc = self.regs.lr();
         let saved_cpsr = self.regs.spsr_svc();
         self.regs.set_cpsr(saved_cpsr);
-        
-        // 2. Set PC to return address (LR)
-        let return_pc = self.regs.lr();
         self.regs.set_pc(return_pc);
     }
 
@@ -2238,6 +2652,9 @@ impl Cpu {
             } else {
                 self.read_mem_u32(addr)
             };
+            if self.exception_raised {
+                return;
+            }
             self.regs.write(rd, val);
         } else {
             // STR: Rd → write to memory
@@ -2246,6 +2663,9 @@ impl Cpu {
                 self.write_mem_u8(addr, (val & 0xFF) as u8);
             } else {
                 self.write_mem_u32(addr, val);
+            }
+            if self.exception_raised {
+                return;
             }
         }
 
@@ -2262,7 +2682,7 @@ impl Cpu {
     /// ARM encoding:  cond | 100 | P | U | S | W | L | Rn | register_list
     ///   P (bit 24): 0 = post (after), 1 = pre (before)
     ///   U (bit 23): 0 = down (decrement), 1 = up (increment)
-    ///   S (bit 22): PSR / force user mode (not implemented)
+    ///   S (bit 22): with PC in an LDM list, CPSR ← SPSR; otherwise User-bank registers
     ///   W (bit 21): 1 = write-back (update Rn)
     ///   L (bit 20): 0 = store (STM), 1 = load (LDM)
     ///   Rn [19:16]: base register
@@ -2276,10 +2696,13 @@ impl Cpu {
     fn execute_block_data_transfer(&mut self, instr: u32) {
         let pre       = (instr >> 24) & 1 == 1;
         let up        = (instr >> 23) & 1 == 1;
+        let psr_or_user = (instr >> 22) & 1 == 1;
         let write_back = (instr >> 21) & 1 == 1;
         let load      = (instr >> 20) & 1 == 1;
         let rn = ((instr >> 16) & 0xF) as usize;
         let reg_list = instr & 0xFFFF;
+        let exception_return = psr_or_user && load && (reg_list & 0x8000) != 0;
+        let user_bank = psr_or_user && !exception_return;
 
         // Count how many registers are in the list
         let reg_count = reg_list.count_ones();
@@ -2296,23 +2719,25 @@ impl Cpu {
         };
 
         // Transfer registers — always iterate lowest register first
+        // Loads are staged so an abort mid-list leaves registers untouched (restartable).
+        let mut loaded = [0u32; 16];
         let mut addr = start_addr;
-        for i in 0..16u32 {
+        for i in 0..16usize {
             if reg_list & (1 << i) != 0 {
                 if load {
-                    // LDM: read from memory → register
-                    let val = self.read_mem_u32(addr);
-                    self.regs.write(i as usize, val);
+                    loaded[i] = self.read_mem_u32(addr);
                 } else {
-                    // STM: register → write to memory
-                    let val = self.regs.read(i as usize);
+                    let val = if user_bank { self.regs.read_user(i) } else { self.regs.read(i) };
                     self.write_mem_u32(addr, val);
+                }
+                if self.exception_raised {
+                    return;
                 }
                 addr = addr.wrapping_add(4);
             }
         }
 
-        // Write-back: update base register
+        // Write-back before loads so a loaded base register wins (ARM semantics).
         if write_back {
             let new_base = if up {
                 base.wrapping_add(block_size)
@@ -2320,6 +2745,25 @@ impl Cpu {
                 base.wrapping_sub(block_size)
             };
             self.regs.write(rn, new_base);
+        }
+
+        if load {
+            for i in 0..16usize {
+                if reg_list & (1 << i) != 0 {
+                    if user_bank {
+                        self.regs.write_user(i, loaded[i]);
+                    } else {
+                        self.regs.write(i, loaded[i]);
+                    }
+                }
+            }
+            if exception_return {
+                let mode = self.regs.cpu_mode();
+                if mode != MODE_USER && mode != MODE_SYS {
+                    let spsr = self.regs.spsr(mode);
+                    self.regs.set_cpsr(spsr);
+                }
+            }
         }
     }
 
@@ -2666,7 +3110,8 @@ impl Cpu {
         {
             let _ = (category, instr, pc);
         }
-        self.trigger_exception("Undefined Instruction", MODE_UND, 0x04, 4);
+        let ret = self.instr_addr.wrapping_add(if self.regs.is_thumb() { 2 } else { 4 });
+        self.trigger_exception("Undefined Instruction", MODE_UND, 0x04, ret);
     }
 }
 

@@ -410,7 +410,7 @@
         let mut mmu = Mmu::new(256);
 
         // Binder protocol version (simplified MMIO surface)
-        assert_eq!(mmu.read_u32(0x0A00_0000), 7);
+        assert_eq!(mmu.read_u32(0x1A00_0000), 7);
     }
 
     #[test]
@@ -421,10 +421,10 @@
         assert_eq!(mmu.binder_seq, 0);
 
         // Unknown binder offset still bumps seq (legacy probe)
-        mmu.write_u32(0x0A00_0040, 0);
+        mmu.write_u32(0x1A00_0040, 0);
         assert_eq!(mmu.binder_seq, 1);
 
-        mmu.write_u32(0x0A00_0044, 0);
+        mmu.write_u32(0x1A00_0044, 0);
         assert_eq!(mmu.binder_seq, 2);
     }
 
@@ -433,11 +433,11 @@
         let mut mmu = Mmu::new(4096);
         mmu.write_u32(0x500, 0x1111_0001);
         mmu.write_u32(0x504, 0x2222_0002);
-        mmu.write_u32(0x0A00_0004, 8); // write size
-        mmu.write_u32(0x0A00_0008, 0x500); // write buf
-        mmu.write_u32(0x0A00_000C, 16); // read capacity
-        mmu.write_u32(0x0A00_0010, 0x600); // read buf
-        mmu.write_u32(0x0A00_0014, 1); // DO_WRITE_READ
+        mmu.write_u32(0x1A00_0004, 8); // write size
+        mmu.write_u32(0x1A00_0008, 0x500); // write buf
+        mmu.write_u32(0x1A00_000C, 16); // read capacity
+        mmu.write_u32(0x1A00_0010, 0x600); // read buf
+        mmu.write_u32(0x1A00_0014, 1); // DO_WRITE_READ
         assert_eq!(mmu.binder_status, 0);
         assert_eq!(mmu.binder_tx_count, 2);
         assert_eq!(mmu.read_u32(0x600), 0x7201_0001);
@@ -716,4 +716,70 @@
         assert_eq!(mmu.pipe_status, 0);
         assert_eq!(mmu.read_u8(0x400), b'o');
         assert_eq!(mmu.read_u8(0x401), b'k');
+    }
+
+    // ── Goldfish PIC / timer / platform bus ───────────────────────────
+
+    #[test]
+    fn test_goldfish_timer_alarm_raises_pic_line() {
+        let mut mmu = Mmu::new(4096);
+        mmu.write_u32(0xFF00_0010, 3); // PIC ENABLE timer line
+        mmu.advance_goldfish_clock(1_000);
+        assert_eq!(mmu.read_u32(0xFF00_3000), 1_000); // TIME_LOW latches high
+        assert_eq!(mmu.read_u32(0xFF00_3004), 0);
+
+        mmu.write_u32(0xFF00_300C, 0); // ALARM_HIGH
+        mmu.write_u32(0xFF00_3008, 5_000); // ALARM_LOW arms
+        mmu.advance_goldfish_clock(3_000);
+        assert!(!mmu.irq_line());
+        mmu.advance_goldfish_clock(1_000);
+        assert!(mmu.irq_line());
+        assert_eq!(mmu.read_u32(0xFF00_0000), 1); // STATUS: one pending
+        assert_eq!(mmu.read_u32(0xFF00_0004), 3); // NUMBER: timer irq
+
+        mmu.write_u32(0xFF00_3010, 1); // CLEAR_INTERRUPT
+        assert!(!mmu.irq_line());
+    }
+
+    #[test]
+    fn test_goldfish_pic_masks_disabled_lines() {
+        let mut mmu = Mmu::new(4096);
+        mmu.write_u32(0xFF00_300C, 0);
+        mmu.write_u32(0xFF00_3008, 0); // alarm in the past fires immediately
+        assert!(!mmu.irq_line(), "line not enabled yet");
+        mmu.write_u32(0xFF00_0010, 3);
+        assert!(mmu.irq_line());
+        mmu.write_u32(0xFF00_0008, 0); // DISABLE_ALL
+        assert!(!mmu.irq_line());
+    }
+
+    #[test]
+    fn test_goldfish_pdev_bus_announces_tty() {
+        let mut mmu = Mmu::new(0x10_0000);
+        mmu.write_u32(0xFF00_0010, 1);
+        mmu.write_u32(0xFF00_1000, 0); // OP_INIT
+        assert!(mmu.irq_line());
+
+        assert_eq!(mmu.read_u32(0xFF00_1000), 8); // ADD_DEVICE
+        assert_eq!(mmu.read_u32(0xFF00_1008), 12); // NAME_LEN
+        assert_eq!(mmu.read_u32(0xFF00_1010), 0xFF00_2000); // IO_BASE
+        assert_eq!(mmu.read_u32(0xFF00_1014), 0x1000);
+        assert_eq!(mmu.read_u32(0xFF00_1018), 4); // IRQ
+
+        mmu.write_u32(0xFF00_1004, 0xC000_0800); // GET_NAME into a kernel VA
+        let name: Vec<u8> = (0..12).map(|i| mmu.read_u8(0x800 + i)).collect();
+        assert_eq!(&name, b"goldfish_tty");
+
+        assert_eq!(mmu.read_u32(0xFF00_1000), 0); // DONE
+        assert!(!mmu.irq_line());
+    }
+
+    #[test]
+    fn test_goldfish_tty_write_buffer_from_kernel_va() {
+        let mut mmu = Mmu::new(0x10_0000);
+        mmu.load_bytes(0x900, b"hi\n");
+        mmu.write_u32(0xFF00_2010, 0xC000_0900);
+        mmu.write_u32(0xFF00_2014, 3);
+        mmu.write_u32(0xFF00_2008, 2); // WRITE_BUFFER
+        assert_eq!(mmu.uart_lines.last().map(String::as_str), Some("hi"));
     }

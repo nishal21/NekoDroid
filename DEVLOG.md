@@ -2127,3 +2127,116 @@ char* msg = "Application started";
 - Leaves stub error path; PC ~`0x152ec` in early kernel (still no "Linux version")
 - Next: early MMU / page tables / more UART after stext
 
+
+---
+
+## Session 63 — Fullscreen Mintlify Lottie intro
+
+### Done
+- Rewrote `nekodroid-docs/intro.js`: fullscreen overlay before docs, letterboxed 1600x1200 Lottie, Get Started → home (`/`), Skip + Esc, sessionStorage only after dismiss
+- CSS: `html.nd-intro-active` scroll lock
+- Commit `3352e60` on `nekodroid-docs` main (ahead of origin, **no** Co-authored-by)
+- Mintlify Admin MCP lacks `session:write` / `docs:write` — ship via git push
+
+### Next
+- Push `nekodroid-docs` main so Mintlify redeploys
+- Hard-refresh docs, clear sessionStorage key `nd-intro-seen` to retest
+
+## Session 63b — Mintlify-only intro path
+- Admin MCP cannot write `.js`/`.css` (write_page = MDX only; upload = images only; custom_scripts src must be HTTPS)
+- Created Mintlify workflow **Fullscreen Lottie intro** (`6ace399598c046155da4d4d8`), triggered source-code agent
+- Result: PR https://github.com/nishal21/nekodroid-docs/pull/1 + preview https://nishal21-mintlify-efb34d14.mintlify.site/index
+- Next: user merge PR (or ask agent to merge via manage_workflow_prs); clear sessionStorage `nd-intro-seen` to retest
+
+---
+
+## Session 64 — Docs hub redesign (icons + width)
+
+### Done
+- Homepage no longer uses Mintlify Cards (icons were blank); custom `nd-tile` links with inline Lucide SVGs
+- `style.css`: full-width hub via `body:has(.nd-hub)`, green accent tiles, denser hero + grids
+- `docs.json` primary → `#3DDC84` (was near-white `#E8EAED`)
+- Pushed `d6523d2` to PR branch `admin-mcp/docs-theme-polish-f5381cb`
+- Preview: https://nishal21-admin-mcp-docs-theme-polish-f5381cb.mintlify.site/
+
+### Avoid
+- Doctocat centered-mascot sparse layout (user rejected)
+
+### Next
+- Hard-refresh preview; confirm green tile icons + wide hub
+- Merge PR #2 when approved → live docs
+
+
+## Session 64b — Kill green + fix blank icons
+- Accent → zinc/neutral (no #3DDC84)
+- Broken tiles used polyline/polygon/line; Mintlify MDX dropped them → path-only SVGs
+- Pushed `04c00b0` to polish PR branch
+- Next: hard-refresh preview, confirm Boot Linux / Run APK / Memory map icons
+
+
+## Session 64c — Doctocat-style homepage
+- User wants Doctocat look: centered mascot, light chrome, black primary CTA, 2-up cards + Learn more
+- Rewrote `index.mdx`/`style.css`; appearance default light; primary `#0969DA`
+- Pushed `9ed15b3`; preview https://nishal21-admin-mcp-docs-theme-polish-f5381cb.mintlify.site/
+- Next: hard-refresh preview; merge PR #2 when happy
+
+
+## Session 64d — Liquid Glass placement
+- Glass on mascot dome + GitHub button only (not cards)
+- CSS `backdrop-filter` fallback always; WebGL LiquidGlass desktop-only progressive enhance
+- Lib: https://liquid-glass.ybouane.com/ via jsDelivr
+- Files: `nd-glass.js`, `index.mdx`, `style.css`
+
+
+## Session 64e — Kill white logo pill
+- LiquidGlass mascot shell flexed full-width → giant white capsule
+- Removed glass shell; plain 72px favicon hero again; `nd-glass.js` no-op
+- Pushed `bcedea5`
+
+
+## Session 64f — Invisible Guides / sidebar labels
+- Cause: `colors.primary` was `#F4F4F5` (near-white) → selected Guides item + some sidebar labels invisible on light UI
+- Fix on main via Mintlify: primary/dark `#1F2328`, light `#F0F0F2`
+- CSS contrast guards on branch `fix/docs-nav-contrast` (push to main if still needed)
+- Hard-refresh https://docs.nekodroid.tech/
+
+---
+
+## Session 65 — Goldfish 3.4 kernel boots to userspace
+
+### Result
+- `test-images/zImage` (goldfish 3.4.67) boots end to end: decompress → `start_kernel` → console `ttyS0` on goldfish TTY → `Freeing init memory` → our initramfs `/bin/sh` prints `Hello from nekodroid userspace!` via `write(2)` (~42M guest instructions, ~35s native release)
+- `test_optional_goldfish_kernel_trace` now asserts that line (skips if zImage absent); full log in `target/goldfish_uart.txt`
+- `cargo test --lib --release` → 168 passed; `wasm32-unknown-unknown` release builds
+
+### CPU fixes (src/cpu.rs)
+- Short-descriptor MMU walk: TTBR0/TTBR1 split (TTBCR.N), supersections, large pages, XN small pages
+- Aborts: `MemAccess {Fetch, Read, Write}`; prefetch abort → vector 0x0C (IFSR/IFAR, LR=instr+4); data abort LR=instr+8, DFSR WnR bit; early-boot identity fallback only while PC < 0xC0000000 and not User mode
+- IRQ LR was `next-4`, now `next+4`; `trigger_exception` takes the return address directly
+- Exception return: `LDM {..,pc}^` and `SUBS/MOVS pc,..` restore CPSR from SPSR; `STM/LDM {..}^` without PC use the User bank (new `banked_sp_usr/lr_usr`, `read_user/write_user`)
+- LDREX/STREX(B/H/D), CLREX, SWP, LDRD/STRD, PLD/PLI hints, CPS, SETEND, BLX imm, MSR imm, MLS, UMAAL
+- ADC/SBC/RSC V flag used unsigned widening → broke every signed 64-bit compare (kernel looped forever in a 64-bit shift loop)
+- Full ARMv7 media decoder (`execute_media`): SXT*/UXT* incl. accumulate forms, REV/REV16/REVSH/RBIT, SSAT/USAT (+Q), PKHBT/PKHTB, SMLAD/SMUAD/SMLSD/SMUSD, SMMUL/SMMLA/SMMLS, SDIV/UDIV, USAD8/USADA8, UBFX/SBFX/BFI/BFC. Removed the "Uncompressing Linux" banner gate; `011…1` is never LDR/STR
+- HLE BIOS SWI return reads LR_svc before the mode switch
+- CP15: Cortex-A9 ID regs, TTBR1/TTBCR, IFSR/IFAR, VBAR, PRRR/NMRR, TPIDR*, CONTEXTIDR, unimplemented-access log
+
+### Devices (src/memory.rs)
+- Goldfish PIC `0xff000000` (STATUS/NUMBER/ENABLE/DISABLE/DISABLE_ALL), `Mmu::irq_line()` = VIC OR PIC
+- Goldfish timer `0xff003000`, IRQ 3: virtual ns clock (10 ns/instr, `GOLDFISH_NS_PER_INSTR`), TIME_LOW latches high, one-shot alarm
+- Goldfish platform bus `0xff001000`, IRQ 1: announces `goldfish_tty` (0xff002000, irq 4). Ops are DONE=0, REMOVE=4, ADD=8 (not 1/2)
+- Kernel VA→PA (`PAGE_OFFSET 0xC0000000`) for TTY write buffers and pdev GET_NAME
+- Binder fake MMIO moved `0x0A000000` → `0x1A000000` (was inside the kernel's 256MB RAM)
+- Machine ID `0x5A1` (goldfish, 1441)
+
+### New
+- `src/initramfs.rs`: newc cpio builder + hand-assembled static ARM EABI5 init ELF; `hello_initramfs()` ships `/dev/console`, `/bin/sh`, `/init`
+- Trace knobs: `NEKO_TRACE_BATCHES`, `NEKO_TRACE_DUMP=0xVA:count`, `NEKO_TRACE_FIND=str1,str2`; writes `target/goldfish_log_buf.txt`
+
+### Known gaps / next
+- Thumb-2 32-bit instructions (Android userland is Thumb-2) — top priority before busybox/bionic
+- VFP/NEON (cp10/cp11) — kernel reports VFP "architecture 0"; userspace needs real VFPv3
+- Parallel add/sub (UADD8/SEL…) still raise Undefined; bionic string routines use them
+- No goldfish RTC/events/fb/audio/nand/pipe on the platform bus yet; disassembler mislabels LDRD/STRD as STRH
+- Yaffs Oops without a root image is a genuine 3.4 kernel bug (ERR_PTR from `get_mtd_device`), not emulation
+- Then: static busybox initramfs → bionic → Android ramdisk; browser path via Web Worker + snapshots (ideas from unkernel/wasmdroid; their GPL core is not vendored)
+

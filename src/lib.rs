@@ -6,6 +6,7 @@ pub mod memory;
 pub mod cpu;
 pub mod cp15;
 pub mod android;
+pub mod initramfs;
 
 // ── Browser bindings ──────────────────────────────────────────────────
 #[wasm_bindgen]
@@ -469,6 +470,9 @@ pub fn load_rom(bytes: &[u8]) -> bool {
     })
 }
 
+/// ARM Linux machine number for the Android emulator board (arch/arm/tools/mach-types: 1441).
+const MACH_TYPE_GOLDFISH: u32 = 0x5A1;
+
 /// Loads and boots a Linux kernel zImage/Image.
 #[wasm_bindgen]
 pub fn boot_linux_kernel(kernel_bytes: &[u8], initrd_bytes: &[u8]) -> bool {
@@ -476,7 +480,7 @@ pub fn boot_linux_kernel(kernel_bytes: &[u8], initrd_bytes: &[u8]) -> bool {
         let mut borrow = cell.borrow_mut();
         if let Some(cpu) = borrow.as_mut() {
             let initrd = if initrd_bytes.is_empty() { None } else { Some(initrd_bytes) };
-            cpu.boot_linux(kernel_bytes, initrd, 0x046F); // MACH_TYPE_GOLDFISH
+            cpu.boot_linux(kernel_bytes, initrd, MACH_TYPE_GOLDFISH);
             CYCLE_COUNT.store(0, Ordering::Relaxed);
             true
         } else {
@@ -725,9 +729,7 @@ pub fn boot_android(kernel_bytes: &[u8], system_img: &[u8], ramdisk_img: &[u8], 
             // Set up Android-specific boot parameters
             let initrd = if ramdisk_img.is_empty() { None } else { Some(ramdisk_img) };
             
-            // Boot with Android machine ID (goldfish = 0x46F, versatile = 0x183)
-            // Android emulator uses goldfish machine ID
-            cpu.boot_linux(kernel_bytes, initrd, 0x046F);
+            cpu.boot_linux(kernel_bytes, initrd, MACH_TYPE_GOLDFISH);
             
             // Set Android-specific boot args registers
             // R1 = machine type (already set by boot_linux)
@@ -741,7 +743,7 @@ pub fn boot_android(kernel_bytes: &[u8], system_img: &[u8], ramdisk_img: &[u8], 
                 // This requires detecting when init finishes and launching the app
             }
             
-            log("🚀 Android boot initiated (Goldfish machine: 0x46F)");
+            log(&format!("🚀 Android boot initiated (Goldfish machine: {MACH_TYPE_GOLDFISH:#X})"));
             true
         } else {
             log("❌ Cannot boot Android: CPU not initialized");
@@ -815,7 +817,7 @@ mod tests {
         ARM_CPU.with(|cell| {
             let borrow = cell.borrow();
             let cpu = borrow.as_ref().expect("CPU should be initialized");
-            assert_eq!(cpu.regs.read(1), 0x046F); // goldfish
+            assert_eq!(cpu.regs.read(1), MACH_TYPE_GOLDFISH);
         });
     }
 
@@ -1162,6 +1164,269 @@ mod tests {
             }
         }
         assert!(done_batch.is_some(), "expected done, booting");
+    }
+
+    /// Session 63: trace the decompressed kernel (MMU on, exceptions, CP15 gaps).
+    /// Diagnostic only: prints what happens after "done, booting the kernel."
+    #[test]
+    fn test_optional_goldfish_kernel_trace() {
+        let path = std::path::Path::new("test-images/zImage");
+        if !path.exists() {
+            return;
+        }
+        let kernel = std::fs::read(path).expect("read zImage");
+        ARM_CPU.with(|cell| {
+            *cell.borrow_mut() = Some(cpu::Cpu::new(256 * 1024 * 1024));
+        });
+        let initrd = initramfs::hello_initramfs("Hello from nekodroid userspace!\n");
+        assert!(boot_linux_kernel(&kernel, &initrd));
+
+        let mut reached_done = false;
+        for _ in 0..400u32 {
+            let _ = run_batch(500_000, 50_000);
+            let done = ARM_CPU.with(|cell| {
+                let b = cell.borrow();
+                let c = b.as_ref().unwrap();
+                c.mmu.uart_lines.iter().any(|l| l.contains("done"))
+                    || c.mmu.uart_buffer().contains("done")
+            });
+            if done {
+                reached_done = true;
+                break;
+            }
+        }
+        assert!(reached_done, "decompressor never printed done");
+
+        const RING: usize = 48;
+        let mut ring = [0u32; RING];
+        let mut ring_pos = 0usize;
+        let mut events: Vec<String> = Vec::new();
+        let mut first_high: Option<(u32, u32)> = None;
+        let (mut prev_mode, mut prev_sctlr) = ARM_CPU.with(|cell| {
+            let b = cell.borrow();
+            let c = b.as_ref().unwrap();
+            (c.regs.cpu_mode(), c.cp15.c1_sctlr)
+        });
+        let budget = 4_000_000u32;
+        let mut steps = 0u32;
+        while steps < budget {
+            let pc_before = ARM_CPU.with(|cell| cell.borrow().as_ref().unwrap().regs.pc());
+            ring[ring_pos % RING] = pc_before;
+            ring_pos += 1;
+            if !step_cpu() {
+                events.push(format!("halted at step {steps} pc={pc_before:#x}"));
+                break;
+            }
+            steps += 1;
+            let (pc, mode, sctlr, dfar, dfsr, ttbr0) = ARM_CPU.with(|cell| {
+                let b = cell.borrow();
+                let c = b.as_ref().unwrap();
+                (
+                    c.regs.pc(),
+                    c.regs.cpu_mode(),
+                    c.cp15.c1_sctlr,
+                    c.cp15.c6_dfar,
+                    c.cp15.c5_dfsr,
+                    c.cp15.c2_ttbr0,
+                )
+            });
+            if first_high.is_none() && pc >= 0xC000_0000 {
+                first_high = Some((steps, pc));
+                events.push(format!("step {steps}: first PC in kernel VA {pc:#x} (from {pc_before:#x})"));
+            }
+            if sctlr != prev_sctlr && events.len() < 60 {
+                events.push(format!(
+                    "step {steps}: SCTLR {prev_sctlr:#x} -> {sctlr:#x} at pc={pc_before:#x} ttbr0={ttbr0:#x}"
+                ));
+                prev_sctlr = sctlr;
+            }
+            if mode != prev_mode {
+                if events.len() < 60 {
+                    events.push(format!(
+                        "step {steps}: mode {prev_mode:#x} -> {mode:#x} from pc={pc_before:#x} to {pc:#x} dfar={dfar:#x} dfsr={dfsr:#x}"
+                    ));
+                }
+                prev_mode = mode;
+                let vector_base = if sctlr & (1 << 13) != 0 { 0xFFFF_0000 } else { 0 };
+                if (mode == 0x17 || mode == 0x1b) && (pc & !0x1F) == vector_base {
+                    ARM_CPU.with(|cell| {
+                        let b = cell.borrow();
+                        let c = b.as_ref().unwrap();
+                        let regs: Vec<String> =
+                            (0..15).map(|r| format!("r{r}={:#x}", c.regs.read(r))).collect();
+                        eprintln!("  regs at fault: {}", regs.join(" "));
+                        let base = pc_before.wrapping_sub(0x40);
+                        for i in 0..20u32 {
+                            let a = base.wrapping_add(i * 4);
+                            let mark = if a == pc_before { "=>" } else { "  " };
+                            eprintln!("  {mark} {a:#010x}: {}", c.disassemble_at(a));
+                        }
+                    });
+                    break;
+                }
+            }
+        }
+
+        let (unimpl, lines, partial, pc_now, aborts) = ARM_CPU.with(|cell| {
+            let b = cell.borrow();
+            let c = b.as_ref().unwrap();
+            (
+                c.cp15.unimplemented.clone(),
+                c.mmu.uart_lines.clone(),
+                c.mmu.uart_buffer().to_string(),
+                c.regs.pc(),
+                c.abort_count,
+            )
+        });
+        eprintln!("== kernel trace: steps={steps} pc_now={pc_now:#x} aborts={aborts}");
+        ARM_CPU.with(|cell| {
+            let b = cell.borrow();
+            let c = b.as_ref().unwrap();
+            if let Some(from) = c.low_pc_from {
+                eprintln!(
+                    "  low jump from {from:#x}: {} lr={:#x} r0={:#x} cpsr={:#x}",
+                    cpu::Cpu::disassemble_instruction(c.low_pc_instr),
+                    c.low_pc_lr,
+                    c.low_pc_r0,
+                    c.low_pc_cpsr
+                );
+                let base = from.wrapping_sub(0x30);
+                for i in 0..16u32 {
+                    let a = base.wrapping_add(i * 4);
+                    let mark = if a == from { "=>" } else { "  " };
+                    eprintln!("  {mark} {a:#010x}: {}", c.disassemble_at(a));
+                }
+            }
+        });
+        for e in &events {
+            eprintln!("  event: {e}");
+        }
+        eprintln!("  cp15 unimplemented (w,crn,crm,opc1,opc2): {unimpl:?}");
+        eprintln!("  uart lines={lines:?} partial={partial:?}");
+
+        // Keep running in big batches; printk text lands in log_buf before any console.
+        let mut last_pc = 0u32;
+        let batches: u32 = std::env::var("NEKO_TRACE_BATCHES").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+        for batch in 0..batches {
+            let ran = run_batch(500_000, 50_000);
+            let (pc, uart_n, halted) = ARM_CPU.with(|cell| {
+                let b = cell.borrow();
+                let c = b.as_ref().unwrap();
+                (c.regs.pc(), c.mmu.uart_lines.len(), c.halted)
+            });
+            if batch % 25 == 0 || halted || ran == 0 {
+                eprintln!("  batch {batch}: pc={pc:#x} uart_lines={uart_n} ran={ran}");
+            }
+            let panicked = ARM_CPU.with(|cell| {
+                let b = cell.borrow();
+                let c = b.as_ref().unwrap();
+                c.mmu.uart_lines.iter().any(|l| l.contains("Kernel panic") || l.contains("nekodroid userspace"))
+            });
+            if halted || ran == 0 || panicked {
+                break;
+            }
+            let _ = uart_n;
+            last_pc = pc;
+        }
+        let _ = last_pc;
+        ARM_CPU.with(|cell| {
+            let mut b = cell.borrow_mut();
+            let c = b.as_mut().unwrap();
+            eprintln!(
+                "  goldfish: pdev={:?} pic_en={:#x} pic_pend={:#x} time_ns={} cpsr={:#x} sctlr={:#x}",
+                c.mmu.pdev_announced(),
+                c.mmu.goldfish_pic_enabled,
+                c.mmu.goldfish_pic_pending.get(),
+                c.mmu.goldfish_time_ns,
+                c.regs.cpsr(),
+                c.cp15.c1_sctlr
+            );
+            let pc = c.regs.pc();
+            for k in 0..64u32 {
+                let a = pc.wrapping_sub(160).wrapping_add(k * 4);
+                let w = c.read_mem_u32(a);
+                eprintln!("    spin {a:#010x}: {w:08x} {}", c.disassemble_at(a));
+            }
+            for r in 0..15 {
+                eprint!(" r{r}={:#x}", c.regs.read(r));
+            }
+            eprintln!();
+            // NEKO_TRACE_FIND=ttyGF,ttyS lists physical hits of strings in the first 8MB.
+            if let Ok(spec) = std::env::var("NEKO_TRACE_FIND") {
+                for needle in spec.split(',').map(str::as_bytes) {
+                    let mut hits = Vec::new();
+                    for a in 0..(8u32 << 20) {
+                        if needle.iter().enumerate().all(|(i, &ch)| c.mmu.read_u8(a + i as u32) == ch) {
+                            let ctx: String = (0..96u32)
+                                .map(|i| c.mmu.read_u8(a + i))
+                                .map(|b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
+                                .collect();
+                            hits.push(format!("{a:#x}:{ctx}"));
+                            if hits.len() >= 6 {
+                                break;
+                            }
+                        }
+                    }
+                    eprintln!("  find {:?}: {hits:?}", String::from_utf8_lossy(needle));
+                }
+            }
+            // NEKO_TRACE_DUMP=0xc01dc4a0:32 dumps raw words + disassembly of a VA range.
+            if let Ok(spec) = std::env::var("NEKO_TRACE_DUMP") {
+                for part in spec.split(',') {
+                    let (a, n) = part.split_once(':').unwrap_or((part, "32"));
+                    let start = u32::from_str_radix(a.trim_start_matches("0x"), 16).unwrap_or(0);
+                    let count: u32 = n.parse().unwrap_or(32);
+                    for k in 0..count {
+                        let va = start.wrapping_add(k * 4);
+                        let w = c.read_mem_u32(va);
+                        eprintln!("    dump {va:#010x}: {w:08x} {}", c.disassemble_at(va));
+                    }
+                }
+            }
+            let _ = std::fs::write("target/goldfish_uart.txt", c.mmu.uart_lines.join("\n"));
+            eprintln!("  uart lines: {} (full text in target/goldfish_uart.txt)", c.mmu.uart_lines.len());
+            assert!(
+                c.mmu.uart_lines.iter().any(|l| l.contains("Hello from nekodroid userspace!")),
+                "goldfish kernel must boot to the initramfs init and print via write(2)"
+            );
+            // Find "Linux version" copies in low RAM; the 2nd+ is printk's log_buf.
+            let needle = b"Linux version";
+            let scan = 32 * 1024 * 1024u32;
+            let mut hits = Vec::new();
+            let mut a = 0u32;
+            while a + needle.len() as u32 <= scan && hits.len() < 8 {
+                if needle.iter().enumerate().all(|(i, &ch)| c.mmu.read_u8(a + i as u32) == ch) {
+                    hits.push(a);
+                    a += needle.len() as u32;
+                } else {
+                    a += 1;
+                }
+            }
+            eprintln!("  'Linux version' at phys {hits:x?}");
+            for &h in hits.iter().skip(1).take(1) {
+                let mut text = String::new();
+                for i in 0..32_768u32 {
+                    let ch = c.mmu.read_u8(h + i);
+                    match ch {
+                        b'\n' => text.push('\n'),
+                        0x20..=0x7E => text.push(ch as char),
+                        _ => {}
+                    }
+                }
+                let _ = std::fs::write("target/goldfish_log_buf.txt", &text);
+                let tail: String = text.chars().rev().take(6000).collect::<Vec<_>>().into_iter().rev().collect();
+                eprintln!("  ---- log_buf (tail) ----\n{tail}\n  -----------------");
+            }
+        });
+        eprintln!("  last PCs:");
+        ARM_CPU.with(|cell| {
+            let b = cell.borrow();
+            let c = b.as_ref().unwrap();
+            for i in 0..RING {
+                let a = ring[(ring_pos + i) % RING];
+                eprintln!("    {a:#010x}: {}", c.disassemble_at(a));
+            }
+        });
     }
 }
 

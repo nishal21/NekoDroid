@@ -56,6 +56,6 @@ Classic serial is at `0xFF002000`:
 | 0x08 | CMD | 2 = WRITE_BUFFER |
 | 0x10 / 0x14 | DATA_PTR / DATA_LEN | buffer write |
 
-`boot_linux_kernel` uses goldfish machine id `0x046F` and cmdline `console=ttyS0 earlyprintk …`.
+`boot_linux_kernel` uses goldfish machine id `0x5A1` (1441) and cmdline `console=ttyS0 earlyprintk …`.
 
 Kernel decompress can take millions of instructions before the first UART byte; the step smoke checks PC progress and reports UART if/when it appears.
