@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Neko Counter</string>
+    <string name="stats_title">Stats</string>
+    <string name="increment">Tap +1</string>
+    <string name="reset">Reset</string>
+    <string name="greet">Greet</string>
+    <string name="stats">Open stats</string>
+    <string name="name_hint">Your name</string>
+    <string name="anon">stranger</string>
+    <string name="reset_done">Counter reset</string>
+    <string name="back">Back</string>
+</resources>

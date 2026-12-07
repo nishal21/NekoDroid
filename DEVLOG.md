@@ -2130,7 +2130,6 @@ char* msg = "Application started";
 
 ---
 
-<<<<<<< HEAD
 ## Session 63 — Fullscreen Mintlify Lottie intro
 
 ### Done
@@ -2241,8 +2240,7 @@ char* msg = "Application started";
 - Yaffs Oops without a root image is a genuine 3.4 kernel bug (ERR_PTR from `get_mtd_device`), not emulation
 - Then: static busybox initramfs → bionic → Android ramdisk; browser path via Web Worker + snapshots (ideas from unkernel/wasmdroid; their GPL core is not vendored)
 
-=======
-## Session 63 — Screen-reader labels (2026-10-23)
+## Session 63a — Screen-reader labels (2026-10-23)
 
 ### Fix
 - Associate the existing captions with the hex textarea and kernel/initramfs file inputs; retain their block layout.
@@ -2254,4 +2252,30 @@ char* msg = "Application started";
 - `npm run build:wasm` and `npm run build`: passed.
 - Chrome's accessibility tree reports all three labels and text-only names for all 15 buttons; Pause/Resume names toggle correctly.
 - At 1280px and 390px viewport widths, before/after control geometry and screenshots match with animation and volatile console text disabled equally. No physical screen reader was tested.
->>>>>>> 91e24b5915d6947a206d4a6db3b6e03510f0e816
+## Session 66 — pixelcore skill, user scope (2026-12-07)
+
+### Result
+- Moved off the project. `npx skills add xikhar/pixelcore -g -y --agent cursor` copied v0.2.0 to `~\.agents\skills\pixelcore`.
+- `npx skills remove pixelcore -y` deleted the project copy under `.agents/skills/pixelcore`.
+- `skills list -g` shows pixelcore for Cursor, source `xikhar/pixelcore`.
+
+### Next
+- Available in every project on this machine. Read `~\.agents\skills\pixelcore\SKILL.md` before pixel-art, loop, character, game, or HUD work.
+- Do not vendor the engine into the emulator. Delete the empty project `skills-lock.json` if it is still untracked.
+
+---
+
+## Session 67 — APK opens in the browser
+
+### Result
+- `src/apkrt/` runs a real APK: DEX (fields, try/catch, every opcode), binary AndroidManifest, resources.arsc, view inflation, click/text/back/dialog.
+- `testdata/apks/counter.apk` (built with aapt2 + javac 21 + d8, sources in `testapps/counter`) launches, counts, greets, toasts, and opens a second activity. `cargo test --lib -- --skip goldfish` → 159 passed.
+- Browser: Load APK draws a phone frame from `apk_ui()` JSON. Clicks call `apk_click`. Rebuild wasm with `npm run build:wasm` before `npm run dev`.
+
+### Limits
+- This is a framework subset (widgets, resources, intents, toasts, dialogs, handlers), not a full Android system image.
+- Apps that call APIs we don't implement log `unsupported API stubbed` and get a dummy return. Thumb-2 / full goldfish userspace is still separate.
+
+### Next
+- Point a real third-party APK at it and extend `widgets.rs` / `framework.rs` for the APIs it logs.
+- Thumb-2, then VFP, before expecting the goldfish kernel to run an APK natively.

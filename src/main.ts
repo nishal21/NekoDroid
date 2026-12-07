@@ -21,10 +21,15 @@ import init, {
   load_apk,
   launch_apk,
   run_dalvik_batch,
-    get_dalvik_logs,
+  get_dalvik_logs,
   get_apk_info,
-  blit_dalvik_text_to_vram,
   dalvik_touch,
+  apk_ui,
+  apk_click,
+  apk_input,
+  apk_back,
+  apk_dialog,
+  apk_asset,
 } from '../pkg/nekodroid.js';
 
 const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
@@ -41,6 +46,51 @@ let pendingInitrd: Uint8Array = new Uint8Array(); // Empty by default
 
 // ── Types ──────────────────────────────────────────────────────────────
 type RenderMode = 'noise' | 'gradient' | 'plasma' | 'vram';
+
+type ViewNode = {
+  h: number;
+  k: string;
+  text?: string;
+  hint?: string;
+  tc?: string;
+  ts?: number;
+  st?: number;
+  bg?: string;
+  bgimg?: string;
+  rad?: number;
+  stroke?: [number, string];
+  img?: string;
+  v?: number;
+  g?: number;
+  w: number;
+  ht: number;
+  wt?: number;
+  p?: number[];
+  m?: number[];
+  vis?: number;
+  dis?: number;
+  ck?: number;
+  click?: number;
+  pw?: number;
+  prog?: number;
+  max?: number;
+  alpha?: number;
+  el?: number;
+  url?: string;
+  html?: string;
+  c?: ViewNode[];
+};
+
+type ApkUi = {
+  error?: string;
+  package?: string;
+  label?: string;
+  title?: string;
+  stack?: number;
+  root: ViewNode | null;
+  toasts?: string[];
+  dialogs?: { obj: number; title: string; message: string; buttons: { which: number; label: string }[]; items: string[]; view: ViewNode | null }[];
+};
 
 // ── Build the UI ───────────────────────────────────────────────────────
 const app = document.querySelector<HTMLDivElement>('#app')!;
@@ -166,7 +216,7 @@ app.innerHTML = `
           </button>
         </div>
         <div class="apk-upload-section" style="margin-top: 15px; padding: 10px; border: 1px dashed var(--border-color);">
-          <div style="font-family: var(--font-mono); font-size: 0.65rem; color: var(--text-muted); margin-bottom: 5px;">APK (HLE DEX — not full Android)</div>
+          <div style="font-family: var(--font-mono); font-size: 0.65rem; color: var(--text-muted); margin-bottom: 5px;">APK PLAYER</div>
           <input type="file" id="apk-file-input" accept=".apk" style="display: none;" />
           <button id="btn-upload-apk" class="debug-btn hex-upload-btn" style="background: linear-gradient(135deg, #9a3412, #ea580c); border-color: #fb923c;">
             <span class="btn-icon" aria-hidden="true">📦</span> Load APK
@@ -189,6 +239,19 @@ app.innerHTML = `
 const canvas = document.getElementById('screen') as HTMLCanvasElement;
 const canvasWrapper = document.getElementById('canvas-wrapper')!;
 canvasWrapper.appendChild(canvas);
+
+const apkStage = document.createElement('div');
+apkStage.id = 'apk-stage';
+apkStage.hidden = true;
+apkStage.innerHTML = `
+  <div class="apk-phone">
+    <div class="apk-top">
+      <button id="apk-back" type="button">Back</button>
+      <div id="apk-title"></div>
+    </div>
+    <div id="apk-body"></div>
+  </div>`;
+canvasWrapper.appendChild(apkStage);
 
 // ── DOM refs ───────────────────────────────────────────────────────────
 const btnNoise = document.getElementById('btn-noise') as HTMLButtonElement;
@@ -803,51 +866,238 @@ async function main() {
 
     const apkInput = document.getElementById('apk-file-input') as HTMLInputElement;
     const apkLogcat = document.getElementById('apk-logcat')!;
-    document.getElementById('btn-upload-apk')!.addEventListener('click', () => apkInput.click());
-    apkInput.addEventListener('change', () => {
-      const file = apkInput.files?.[0];
-      if (!file) return;
+    const apkBody = document.getElementById('apk-body')!;
+    const apkTitle = document.getElementById('apk-title')!;
+    const assetUrls = new Map<string, string>();
+
+    const assetUrl = (path: string) => {
+      const hit = assetUrls.get(path);
+      if (hit) return hit;
+      const bytes = apk_asset(path);
+      if (!bytes || bytes.length === 0) return '';
+      const url = URL.createObjectURL(new Blob([bytes.slice()]));
+      assetUrls.set(path, url);
+      return url;
+    };
+
+    const px = (n: number) => (n < 0 ? '' : `${n}px`);
+    const applyBox = (el: HTMLElement, n: ViewNode) => {
+      if (n.w === -1) el.style.width = '100%';
+      else if (n.w >= 0) el.style.width = px(n.w);
+      if (n.ht === -1) el.style.height = '100%';
+      else if (n.ht >= 0) el.style.height = px(n.ht);
+      if (n.wt) el.style.flexGrow = String(n.wt);
+      const p = n.p ?? [0, 0, 0, 0];
+      const m = n.m ?? [0, 0, 0, 0];
+      el.style.padding = `${p[1]}px ${p[2]}px ${p[3]}px ${p[0]}px`;
+      el.style.margin = `${m[1]}px ${m[2]}px ${m[3]}px ${m[0]}px`;
+      if (n.bg) el.style.background = n.bg;
+      if (n.bgimg) {
+        const url = assetUrl(n.bgimg);
+        if (url) el.style.backgroundImage = `url("${url}")`;
+      }
+      if (n.rad) el.style.borderRadius = `${n.rad}px`;
+      if (n.stroke) el.style.border = `${n.stroke[0]}px solid ${n.stroke[1]}`;
+      if (n.alpha != null && n.alpha < 1) el.style.opacity = String(n.alpha);
+      if (n.el) el.style.boxShadow = `0 ${n.el}px ${n.el * 2}px rgba(0,0,0,.25)`;
+      if (n.dis) el.style.opacity = '0.4';
+      const g = n.g ?? 0;
+      if ((g & 0x7) === 1) el.style.alignItems = 'center';
+      if ((g & 0x7) === 5) el.style.alignItems = 'flex-end';
+      if ((g & 0x70) === 0x10) el.style.justifyContent = 'center';
+      if ((g & 0x70) === 0x50) el.style.justifyContent = 'flex-end';
+      if (n.vis === 8) el.hidden = true;
+      if (n.vis === 4) el.style.visibility = 'hidden';
+    };
+
+    const renderNode = (n: ViewNode): HTMLElement => {
+      const box = ['linear', 'frame', 'relative', 'constraint', 'scroll', 'hscroll', 'toolbar', 'list', 'view'].includes(n.k);
+      const el = document.createElement(n.k === 'button' ? 'button' : 'div');
+      el.className = `av av-${n.k}`;
+      el.dataset.h = String(n.h);
+      if (box || n.k === 'scroll' || n.k === 'list') {
+        const vertical = n.v === 1 || n.k === 'list' || n.k === 'scroll';
+        el.style.display = 'flex';
+        el.style.flexDirection = n.k === 'hscroll' || (!vertical && n.k === 'linear') ? 'row' : 'column';
+        if (n.k === 'frame' || n.k === 'relative' || n.k === 'constraint') el.style.position = 'relative';
+      }
+      applyBox(el, n);
+      if (n.k === 'text' || n.k === 'button' || n.k === 'toolbar') {
+        el.textContent = n.text ?? '';
+        if (n.tc) el.style.color = n.tc;
+        if (n.ts) el.style.fontSize = `${n.ts}px`;
+        if (n.st) el.style.fontWeight = '700';
+        el.style.textAlign = (n.g ?? 0) & 1 ? 'center' : '';
+      } else if (n.k === 'edit') {
+        const input = document.createElement('input');
+        input.className = 'apk-field';
+        input.value = n.text ?? '';
+        input.placeholder = n.hint ?? '';
+        if (n.pw) input.type = 'password';
+        input.addEventListener('change', () => refresh(() => apk_input(n.h, input.value)));
+        el.appendChild(input);
+      } else if (n.k === 'check' || n.k === 'switch' || n.k === 'radio') {
+        const input = document.createElement('input');
+        input.type = n.k === 'radio' ? 'radio' : 'checkbox';
+        input.checked = !!n.ck;
+        input.addEventListener('change', (ev) => {
+          ev.stopPropagation();
+          refresh(() => apk_click(n.h));
+        });
+        el.appendChild(input);
+        el.append(n.text ?? '');
+      } else if (n.k === 'image' || n.k === 'imagebutton') {
+        if (n.img) {
+          const img = document.createElement('img');
+          img.src = assetUrl(n.img);
+          img.alt = '';
+          img.style.width = n.w > 0 ? px(n.w) : '100%';
+          img.style.height = n.ht > 0 ? px(n.ht) : 'auto';
+          el.appendChild(img);
+        }
+      } else if (n.k === 'seek' || n.k === 'progress') {
+        const input = document.createElement('input');
+        input.type = 'range';
+        input.max = String(n.max ?? 100);
+        input.value = String(n.prog ?? 0);
+        input.style.width = '100%';
+        el.appendChild(input);
+      } else if (n.k === 'web') {
+        el.textContent = n.url || n.html || '';
+      }
+      if ((n.click || n.k === 'button' || n.k === 'imagebutton') && n.k !== 'check' && n.k !== 'switch' && n.k !== 'radio' && n.k !== 'edit') {
+        el.style.cursor = 'pointer';
+        el.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          refresh(() => apk_click(n.h));
+        });
+      }
+      for (const child of n.c ?? []) el.appendChild(renderNode(child));
+      return el;
+    };
+
+    const paint = (raw: string) => {
+      let ui: ApkUi;
+      try {
+        ui = JSON.parse(raw) as ApkUi;
+      } catch (e) {
+        addLog(`UI json: ${e}`, 'system');
+        return;
+      }
+      if (ui.error) {
+        addLog(ui.error, 'system');
+        return;
+      }
+      canvas.hidden = true;
+      apkStage.hidden = false;
+      apkTitle.textContent = ui.title || ui.label || ui.package || '';
+      apkBody.replaceChildren();
+      if (ui.root) apkBody.appendChild(renderNode(ui.root));
+      const old = apkBody.querySelectorAll('.apk-toast, .apk-dialog-back');
+      old.forEach((n) => n.remove());
+      const toast = ui.toasts?.[ui.toasts.length - 1];
+      if (toast) {
+        const t = document.createElement('div');
+        t.className = 'apk-toast';
+        t.textContent = toast;
+        apkBody.appendChild(t);
+      }
+      const dialog = ui.dialogs?.[ui.dialogs.length - 1];
+      if (dialog) {
+        const back = document.createElement('div');
+        back.className = 'apk-dialog-back';
+        const card = document.createElement('div');
+        card.className = 'apk-dialog';
+        if (dialog.title) {
+          const h = document.createElement('h3');
+          h.textContent = dialog.title;
+          card.appendChild(h);
+        }
+        if (dialog.message) {
+          const p = document.createElement('p');
+          p.textContent = dialog.message;
+          card.appendChild(p);
+        }
+        if (dialog.view) card.appendChild(renderNode(dialog.view));
+        dialog.items.forEach((item, i) => {
+          const b = document.createElement('button');
+          b.className = 'apk-item';
+          b.textContent = item;
+          b.addEventListener('click', () => refresh(() => apk_dialog(dialog.obj, 0, i)));
+          card.appendChild(b);
+        });
+        for (const b of dialog.buttons) {
+          const btn = document.createElement('button');
+          btn.textContent = b.label;
+          btn.addEventListener('click', () => refresh(() => apk_dialog(dialog.obj, b.which, -1)));
+          card.appendChild(btn);
+        }
+        back.appendChild(card);
+        apkBody.appendChild(back);
+      }
+      apkLogcat.textContent = get_dalvik_logs() || '(no logcat)';
+    };
+
+    const refresh = (fn: () => string) => {
+      try {
+        paint(fn());
+      } catch (e) {
+        addLog(`APK event error: ${e}`, 'system');
+      }
+    };
+
+    const openApk = (bytes: Uint8Array, name: string) => {
+      assetUrls.forEach((url) => URL.revokeObjectURL(url));
+      assetUrls.clear();
+      if (!load_apk(bytes)) {
+        addLog(`Could not read ${name}`, 'system');
+        return;
+      }
+      addLog(`${name}: ${get_apk_info()}`, 'info');
+      if (!launch_apk()) {
+        addLog('Launch failed', 'system');
+        return;
+      }
+      run_dalvik_batch(1);
+      paint(apk_ui());
+      addLog(`Running ${name}`, 'success');
+    };
+
+    const readApk = (file: File) => {
       if (file.size > MAX_UPLOAD_BYTES) {
         addLog(`APK too large (${file.size} bytes). Limit is ${MAX_UPLOAD_BYTES}.`, 'system');
-        apkInput.value = '';
         return;
       }
       const reader = new FileReader();
-      reader.onload = () => {
-        try {
-          const bytes = new Uint8Array(reader.result as ArrayBuffer);
-          const ok = load_apk(bytes);
-          if (ok) {
-            addLog(`APK loaded: ${file.name} (${bytes.length} bytes)`, 'success');
-            addLog(get_apk_info(), 'info');
-          } else {
-            addLog('APK load failed (see console)', 'system');
-          }
-        } catch (e) {
-          addLog(`APK load error: ${e}`, 'system');
-        }
-        apkInput.value = '';
-      };
+      reader.onload = () => openApk(new Uint8Array(reader.result as ArrayBuffer), file.name);
       reader.onerror = () => addLog('Failed to read APK file', 'system');
       reader.readAsArrayBuffer(file);
-    });
+    };
 
+    document.getElementById('btn-upload-apk')!.addEventListener('click', () => apkInput.click());
+    apkInput.addEventListener('change', () => {
+      const file = apkInput.files?.[0];
+      apkInput.value = '';
+      if (file) readApk(file);
+    });
     document.getElementById('btn-run-apk')!.addEventListener('click', () => {
       try {
         if (!launch_apk()) {
           addLog('Launch failed — load an APK first', 'system');
           return;
         }
-        const steps = run_dalvik_batch(50_000);
-        blit_dalvik_text_to_vram();
-        setMode('vram', btnVram);
-        const logs = get_dalvik_logs();
-        apkLogcat.textContent = logs || '(no HLE logs)';
-        addLog(`HLE Dalvik ran ${steps} steps`, 'success');
-        if (logs) addLog(logs, 'info');
+        run_dalvik_batch(1);
+        paint(apk_ui());
       } catch (e) {
         addLog(`APK run error: ${e}`, 'system');
       }
+    });
+    document.getElementById('apk-back')!.addEventListener('click', () => refresh(() => apk_back()));
+    apkStage.addEventListener('dragover', (ev) => ev.preventDefault());
+    apkStage.addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      const file = ev.dataTransfer?.files?.[0];
+      if (file) readApk(file);
     });
 
   } catch (err) {

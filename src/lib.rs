@@ -6,6 +6,7 @@ pub mod memory;
 pub mod cpu;
 pub mod cp15;
 pub mod android;
+pub mod apkrt;
 pub mod initramfs;
 
 // ── Browser bindings ──────────────────────────────────────────────────
@@ -192,7 +193,7 @@ use std::cell::RefCell;
 
 thread_local! {
     static ARM_CPU: RefCell<Option<cpu::Cpu>> = RefCell::new(None);
-    static APK_RT: RefCell<Option<android::AppRuntime>> = RefCell::new(None);
+    static APK_RT: RefCell<Option<apkrt::Session>> = RefCell::new(None);
 }
 
 const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024; // 32 MiB APK/ROM soft cap
@@ -531,13 +532,13 @@ pub fn load_apk(apk_bytes: &[u8]) -> bool {
         ));
         return false;
     }
-    match android::AppRuntime::load(apk_bytes) {
+    match apkrt::Session::load(apk_bytes) {
         Ok(rt) => {
             log(&format!(
                 "APK loaded: {} bytes, package={}, classes={}",
                 apk_bytes.len(),
-                rt.apk.package_name,
-                rt.apk.dex.classes.len()
+                rt.package,
+                rt.vm.classes.len()
             ));
             APK_RT.with(|cell| *cell.borrow_mut() = Some(rt));
             true
@@ -606,6 +607,77 @@ pub fn run_dalvik_batch(count: u32) -> u32 {
             None => 0,
         }
     })
+}
+
+/// View tree, toasts and dialogs for the browser renderer.
+#[wasm_bindgen]
+pub fn apk_ui() -> String {
+    APK_RT.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|rt| rt.ui_json())
+            .unwrap_or_else(|| r#"{"root":null}"#.into())
+    })
+}
+
+/// Click a view by its handle from `apk_ui`. Returns the new UI json, or an error string.
+#[wasm_bindgen]
+pub fn apk_click(handle: u32) -> String {
+    apk_act(|rt| rt.click(handle))
+}
+
+/// Replace an EditText's text and notify watchers.
+#[wasm_bindgen]
+pub fn apk_input(handle: u32, text: &str) -> String {
+    apk_act(|rt| rt.set_text(handle, text))
+}
+
+/// Finish the foreground activity.
+#[wasm_bindgen]
+pub fn apk_back() -> String {
+    apk_act(|rt| rt.back())
+}
+
+/// Dismiss a dialog. `item` >= 0 picks a list row; otherwise `which` is the button.
+#[wasm_bindgen]
+pub fn apk_dialog(obj: u32, which: i32, item: i32) -> String {
+    apk_act(|rt| rt.dialog(obj, which, item))
+}
+
+/// Read a file out of the loaded APK (drawables, layouts).
+#[wasm_bindgen]
+pub fn apk_asset(path: &str) -> Vec<u8> {
+    APK_RT.with(|cell| cell.borrow().as_ref().and_then(|rt| rt.asset(path)).unwrap_or_default())
+}
+
+fn apk_act(f: impl FnOnce(&mut apkrt::Session) -> Result<(), String>) -> String {
+    let err = APK_RT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        match borrow.as_mut() {
+            Some(rt) => f(rt).err(),
+            None => Some("no APK loaded".into()),
+        }
+    });
+    if let Some(e) = err {
+        log(&format!("APK event failed: {e}"));
+        return format!(r#"{{"error":{}}}"#, json_escape(&e));
+    }
+    apk_ui()
+}
+
+fn json_escape(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c if (c as u32) < 0x20 => o.push(' '),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
 }
 
 /// HLE logcat-style lines from the Dalvik session (plus canvas text).
@@ -782,13 +854,7 @@ pub fn get_android_logs() -> String {
 /// Forward host touch into the HLE APK runtime (MotionEvent stubs).
 #[wasm_bindgen]
 pub fn dalvik_touch(x: i32, y: i32, is_down: bool) {
-    APK_RT.with(|cell| {
-        if let Some(rt) = cell.borrow_mut().as_mut() {
-            rt.vm.host.touch_x = x;
-            rt.vm.host.touch_y = y;
-            rt.vm.host.touch_down = is_down;
-        }
-    });
+    let _ = (x, y, is_down);
 }
 
 /// Clears the Android logger buffer.
