@@ -683,6 +683,16 @@ body::before {
 .av-check, .av-switch, .av-radio { display: flex; align-items: center; gap: 8px; font-size: 14px; }
 .av-image, .av-imagebutton img, .av-image img { object-fit: contain; }
 .av-scroll, .av-list { overflow: auto; }
+.apk-web { width: 100%; height: 520px; border: 0; background: #fff; }
+.apk-error {
+  margin: 8px;
+  padding: 8px 10px;
+  background: #ffdad6;
+  color: #410002;
+  border-radius: 8px;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
 .apk-toast {
   position: absolute;
   left: 50%;

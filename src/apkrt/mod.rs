@@ -7,6 +7,7 @@ pub mod dexfile;
 pub mod framework;
 pub mod heap;
 pub mod hierarchy;
+pub mod json;
 pub mod jutil;
 pub mod native;
 pub mod player;

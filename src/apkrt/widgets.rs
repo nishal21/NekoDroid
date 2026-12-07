@@ -416,9 +416,18 @@ pub fn view_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
         "getSelectedItemPosition" => vm.heap.view(this).map(|v| v.selection as u32 as u64).unwrap_or(0),
         "loadUrl" | "loadData" | "loadDataWithBaseURL" => {
             let text = vm.str_of(c.obj(0))?;
+            let bundled = if n == "loadUrl" && (text.contains("://localhost") || text.starts_with("capacitor://") || text.starts_with("file:///android_asset/")) {
+                let path = text.strip_prefix("file:///android_asset/").map(|rest| format!("assets/{rest}")).unwrap_or_else(|| "assets/public/index.html".into());
+                vm.fw.read_file(&path).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default()
+            } else {
+                String::new()
+            };
             if let Some(v) = vm.heap.view_mut(this) {
                 if n == "loadUrl" {
                     v.url = text;
+                    if !bundled.is_empty() {
+                        v.html = bundled;
+                    }
                 } else {
                     v.html = text;
                 }
@@ -500,10 +509,104 @@ pub fn init_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
     Ok(None)
 }
 
+fn clear_children(vm: &mut Vm, parent: u32) {
+    let kids = vm.heap.view(parent).map(|n| n.children.clone()).unwrap_or_default();
+    if let Some(n) = vm.heap.view_mut(parent) {
+        n.children.clear();
+    }
+    for k in kids {
+        if let Some(c) = vm.heap.view_mut(k) {
+            if c.parent == parent {
+                c.parent = 0;
+            }
+        }
+    }
+}
+
+fn commit_tx(vm: &mut Vm, tx: u32) -> VmResult<()> {
+    let host = vm.heap.field(tx, "$host") as u32;
+    let ops = vm.fw.frag_ops.iter_mut().find(|(id, _)| *id == tx).map(|(_, ops)| std::mem::take(ops)).unwrap_or_default();
+    let content = vm.fw.activities.iter().find(|a| a.obj == host).map(|a| a.content).unwrap_or(0);
+    for (kind, container_id, frag) in ops {
+        if frag == 0 {
+            continue;
+        }
+        let mut parent = if container_id == 0 || content == 0 { content } else { views::find_by_id(vm, content, container_id) };
+        if parent == 0 {
+            parent = content;
+        }
+        if kind == 1 && parent != 0 {
+            clear_children(vm, parent);
+        }
+        vm.heap.set_field(frag, Rc::from("$host"), host as u64);
+        vm.call_virtual(frag, "onAttach(Landroid/app/Activity;)V", &[host])?;
+        vm.call_virtual(frag, "onAttach(Landroid/content/Context;)V", &[host])?;
+        vm.call_virtual(frag, "onCreate(Landroid/os/Bundle;)V", &[0])?;
+        let inflater = framework::inflater(vm) as u32;
+        let view = vm.call_virtual(
+            frag,
+            "onCreateView(Landroid/view/LayoutInflater;Landroid/view/ViewGroup;Landroid/os/Bundle;)Landroid/view/View;",
+            &[inflater, parent, 0],
+        )? as u32;
+        if view != 0 {
+            vm.heap.set_field(frag, Rc::from("$view"), view as u64);
+            if parent != 0 {
+                views::add_child(vm, parent, view);
+            }
+        }
+        vm.call_virtual(frag, "onViewCreated(Landroid/view/View;Landroid/os/Bundle;)V", &[view, 0])?;
+        vm.call_virtual(frag, "onActivityCreated(Landroid/os/Bundle;)V", &[0])?;
+        vm.call_virtual(frag, "onStart()V", &[])?;
+        vm.call_virtual(frag, "onResume()V", &[])?;
+    }
+    vm.fw.ui_dirty = true;
+    Ok(())
+}
+
 pub fn other_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
     let class = &*c.class;
     let n = &*c.name;
     let this = c.this();
+    if class.ends_with("FragmentManager;") && !c.is_static {
+        return Ok(Some(match n {
+            "beginTransaction" => {
+                let tx = vm.heap.new_obj("Landroidx/fragment/app/FragmentTransaction;");
+                vm.heap.set_field(tx, Rc::from("$host"), vm.heap.field(this, "$host"));
+                vm.fw.frag_ops.push((tx, Vec::new()));
+                tx as u64
+            }
+            "findFragmentById" | "findFragmentByTag" => 0,
+            "executePendingTransactions" => 1,
+            _ => return Ok(None),
+        }));
+    }
+    if class.ends_with("FragmentTransaction;") && !c.is_static {
+        return Ok(Some(match n {
+            "replace" | "add" => {
+                let (id, frag) = if c.param_char(0) == b'I' { (c.int(0), c.obj(1)) } else { (0, c.obj(0)) };
+                let kind = if n == "replace" { 1u8 } else { 0 };
+                if let Some((_, ops)) = vm.fw.frag_ops.iter_mut().find(|(id, _)| *id == this) {
+                    ops.push((kind, id, frag));
+                }
+                this as u64
+            }
+            "remove" => this as u64,
+            "addToBackStack" | "setReorderingAllowed" | "setCustomAnimations" | "attach" | "detach" | "hide" | "show" | "setPrimaryNavigationFragment" => this as u64,
+            "commit" | "commitNow" | "commitAllowingStateLoss" | "commitNowAllowingStateLoss" => {
+                commit_tx(vm, this)?;
+                if n.contains("Now") { 0 } else { 1 }
+            }
+            "isEmpty" => 0,
+            _ => return Ok(None),
+        }));
+    }
+    if class.ends_with("ActivityResultLauncher;") && n == "launch" {
+        let arg = c.obj(0);
+        if matches!(vm.heap.get(arg).map(|o| &o.native), Some(Native::Intent(_))) {
+            vm.fw.pending.push(framework::Pending::Start { intent: arg, request: 1, from: vm.fw.top_activity() });
+        }
+        return Ok(Some(0));
+    }
     if class.ends_with("LayoutParams;") {
         return Ok(Some(match n {
             "setMargins" | "setMarginsRelative" => {

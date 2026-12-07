@@ -163,6 +163,11 @@ pub fn box_to_string(k: BoxKind, v: u64) -> String {
 }
 
 pub fn invoke(vm: &mut Vm, c: &NativeCall) -> VmResult<u64> {
+    if c.class.starts_with("Lorg/json/JSON") {
+        if let Some(v) = super::json::call(vm, c)? {
+            return Ok(v);
+        }
+    }
     if !c.is_static && &*c.name != "<init>" {
         let this = c.this();
         if this == 0 {
@@ -190,6 +195,10 @@ pub fn invoke(vm: &mut Vm, c: &NativeCall) -> VmResult<u64> {
 }
 
 pub fn lenient(vm: &mut Vm, c: &NativeCall) -> u64 {
+    if !vm.fw.compose_noted && c.class.contains("/compose/") {
+        vm.fw.compose_noted = true;
+        vm.fw.log('W', "nekodroid", "Jetpack Compose is not drawn; this screen stays blank unless the app also inflates a View");
+    }
     if &*c.name != "<init>" {
         let sig = format!("{}.{}", pretty_class(&c.class), c.key);
         if vm.fw.unsupported.insert(sig.clone()) {
@@ -421,12 +430,49 @@ fn java_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
             _ => {}
         }
     }
+    if !c.is_static && &*class == "Ljava/lang/Class;" {
+        let this = c.this();
+        let raw = match vm.heap.get(this).map(|o| &o.native) {
+            Some(Native::Class(n)) => n.clone(),
+            _ => Rc::from("Ljava/lang/Object;"),
+        };
+        let dotted = pretty_class(&raw);
+        return Ok(Some(match &*c.name {
+            "getName" | "getCanonicalName" | "getTypeName" => s(vm, &dotted),
+            "getSimpleName" => s(vm, dotted.rsplit('.').next().unwrap_or(&dotted)),
+            "newInstance" => class_new(vm, &raw)?,
+            "asSubclass" => this as u64,
+            "cast" => c.obj(0) as u64,
+            "getAnnotation" | "getDeclaredAnnotation" => 0,
+            "isAnnotationPresent" => 0,
+            "getPackage" => {
+                let pkg = dotted.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+                let o = vm.heap.new_obj("Ljava/lang/Package;");
+                let ps = s(vm, pkg);
+                vm.heap.set_field(o, Rc::from("$name"), ps);
+                o as u64
+            }
+            "desiredAssertionStatus" | "isArray" | "isPrimitive" | "isInterface" | "isEnum" | "isAnnotation" => 0,
+            _ => return Ok(None),
+        }));
+    }
+    if !c.is_static && &*class == "Ljava/lang/Package;" && &*c.name == "getName" {
+        return Ok(Some(vm.heap.field(c.this(), "$name")));
+    }
     if c.is_static {
         if let Some(v) = java_static(vm, c)? {
             return Ok(Some(v));
         }
     }
     Ok(None)
+}
+
+fn class_new(vm: &mut Vm, desc: &str) -> VmResult<u64> {
+    if vm.is_app_class(desc) {
+        Ok(vm.construct(desc, "<init>()V", &[])? as u64)
+    } else {
+        Ok(vm.heap.new_obj(desc) as u64)
+    }
 }
 
 fn java_static(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
@@ -557,6 +603,11 @@ fn java_static(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
             "yield" | "interrupted" => 0,
             _ => return Ok(None),
         },
+        "Ljava/lang/Class;" if name == "forName" => {
+            let n = vm.str_of(c.obj(0))?;
+            let desc = if n.starts_with('L') && n.ends_with(';') { n } else { format!("L{};", n.replace('.', "/")) };
+            vm.class_object(&desc) as u64
+        }
         "Ljava/lang/Enum;" if name == "valueOf" => {
             let cls = match vm.heap.get(c.obj(0)).map(|o| &o.native) {
                 Some(Native::Class(n)) => n.clone(),

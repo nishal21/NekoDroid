@@ -31,6 +31,7 @@ pub enum Native {
     Random(u64),
     Prefs(String),
     Rules(Vec<(u8, i32, u8)>),
+    Stream { data: Rc<Vec<u8>>, pos: usize },
 }
 
 #[derive(Debug)]

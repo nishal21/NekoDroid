@@ -2279,3 +2279,23 @@ char* msg = "Application started";
 ### Next
 - Point a real third-party APK at it and extend `widgets.rs` / `framework.rs` for the APIs it logs.
 - Thumb-2, then VFP, before expecting the goldfish kernel to run an APK natively.
+
+---
+
+## Session 68 — AppCompat and fragment APKs
+
+### Result
+- Bundled AndroidX, Kotlin, Material, and Play libraries are not interpreted. App classes that extend them still run, and the framework calls hit HLE.
+- `FragmentTransaction.replace().commit()` builds the fragment, runs `onCreateView`, and adds that view. `getWindow().getDecorView()` and the common `getSystemService` names return usable objects.
+- A thrown `onCreate` after `setContentView` keeps the screen and puts the error in `apk_ui()` (`error`). The phone shows that banner plus whatever view tree exists.
+- Proof APK: `testdata/apks/world.apk` (`testapps/world`). It extends `AppCompatActivity`, calls `ViewCompat` and `EdgeToEdge`, and hosts a fragment. The bundled framework classes throw if they are executed; the test checks they are not. `cargo test --lib apkrt::player::tests` → 3 passed.
+- Asset streams (`AssetManager.open`, `readLine` returns null at EOF), `Resources.getXml` as a pull parser, `org.json`, `Uri.Builder`, and `Class.forName` / `newInstance`. A local Capacitor APK (`com.eclipse.tictactoe`) now gets through `onCreate` and leaves a WebView at `https://localhost`. That URL is the app's own asset server, which this runtime does not host, so the page stays the bundled `assets/public/index.html` shell.
+
+### Still out of reach
+- Jetpack Compose (logged once, screen stays blank).
+- JNI `.so` libraries and Play Services behavior beyond a stub return.
+- Constraint positioning is still document order.
+
+### Next
+- Load an F-Droid APK whose UI is views and fragments, and stub the first `unsupported API` lines it logs.
+- Thumb-2, then VFP, before the goldfish kernel can run an APK natively.

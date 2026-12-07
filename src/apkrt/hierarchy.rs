@@ -1,24 +1,20 @@
 //! Built-in framework type hierarchy (parents + key interfaces) for classes the
 //! app does not ship, plus the AndroidX bases we deliberately emulate natively.
 
+/// Bundled copies of AndroidX, Kotlin, and Play libraries. Their bytecode calls
+/// into the Android runtime, so it is emulated natively instead of interpreted.
 const FORCED_FRAMEWORK_PREFIXES: &[&str] = &[
-    "Landroidx/appcompat/app/AppCompatActivity",
-    "Landroidx/appcompat/app/AppCompatDelegate",
-    "Landroidx/appcompat/app/AlertDialog",
-    "Landroidx/appcompat/widget/",
-    "Landroidx/fragment/app/FragmentActivity",
-    "Landroidx/activity/",
-    "Landroidx/core/app/ComponentActivity",
-    "Landroidx/core/view/",
-    "Landroidx/core/content/ContextCompat",
-    "Landroidx/core/graphics/Insets",
-    "Landroidx/constraintlayout/widget/",
-    "Landroidx/cardview/widget/",
-    "Landroidx/coordinatorlayout/widget/",
-    "Landroidx/core/widget/NestedScrollView",
+    "Landroidx/",
+    "Landroid/support/",
+    "Landroid/arch/",
+    "Lkotlin/",
+    "Lkotlinx/",
     "Lcom/google/android/material/",
-    "Landroidx/lifecycle/",
-    "Landroidx/savedstate/",
+    "Lcom/google/android/gms/",
+    "Lcom/google/firebase/",
+    "Lcom/google/android/play/",
+    "Lorg/jetbrains/",
+    "Lorg/intellij/",
 ];
 
 pub fn is_forced_framework(name: &str) -> bool {
@@ -162,6 +158,9 @@ const TABLE: &[(&str, &[&str])] = &[
     ("Ljava/lang/ReflectiveOperationException;", &["Ljava/lang/Exception;"]),
     ("Ljava/lang/ClassNotFoundException;", &["Ljava/lang/ReflectiveOperationException;"]),
     ("Ljava/io/IOException;", &["Ljava/lang/Exception;"]),
+    ("Lorg/json/JSONException;", &["Ljava/lang/Exception;"]),
+    ("Ljava/io/FileNotFoundException;", &["Ljava/io/IOException;"]),
+    ("Ljava/io/EOFException;", &["Ljava/io/IOException;"]),
     ("Ljava/lang/VirtualMachineError;", &["Ljava/lang/Error;"]),
     ("Ljava/lang/StackOverflowError;", &["Ljava/lang/VirtualMachineError;"]),
     ("Ljava/lang/OutOfMemoryError;", &["Ljava/lang/VirtualMachineError;"]),

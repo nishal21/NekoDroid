@@ -27,6 +27,13 @@ fn read_zip_entry(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Option
     Some(buf)
 }
 
+fn dex_index(name: &str) -> u32 {
+    if name == "classes.dex" {
+        return 1;
+    }
+    name.trim_start_matches("classes").trim_end_matches(".dex").parse().unwrap_or(u32::MAX)
+}
+
 fn class_desc(package: &str, name: &str) -> String {
     let dotted = if let Some(rest) = name.strip_prefix('.') {
         format!("{package}.{rest}")
@@ -101,7 +108,7 @@ impl Session {
             .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
             .filter(|n| n == "classes.dex" || (n.starts_with("classes") && n.ends_with(".dex")))
             .collect();
-        dex_names.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+        dex_names.sort_by_key(|n| (dex_index(n), n.clone()));
         if dex_names.is_empty() {
             return Err("APK has no classes.dex".into());
         }
@@ -143,8 +150,25 @@ impl Session {
         self.vm.fw.now_ms = 0.0;
         self.vm.fw.wall_ms = 1_700_000_000_000.0;
         match self.start_activity(&class, 0, -1, 0, &title) {
-            Ok(()) => self.drain(),
-            Err(f) => Err(native::fatal_from(&mut self.vm, f)),
+            Ok(()) => match self.drain() {
+                Ok(()) => Ok(()),
+                Err(msg) => {
+                    self.vm.fw.log('E', "nekodroid", &msg);
+                    self.vm.fw.launch_note = Some(msg);
+                    Ok(())
+                }
+            },
+            Err(f) => {
+                let msg = native::fatal_from(&mut self.vm, f);
+                self.vm.fw.log('E', "nekodroid", &msg);
+                self.vm.fw.launch_note = Some(msg.clone());
+                if self.content_root() != 0 {
+                    let _ = self.drain();
+                    Ok(())
+                } else {
+                    Err(msg)
+                }
+            }
         }
     }
 
@@ -227,7 +251,12 @@ impl Session {
             }
             out.push('}');
         }
-        out.push_str("]}");
+        out.push_str("],\"error\":");
+        match &self.vm.fw.launch_note {
+            Some(e) => out.push_str(&views::json_string(e)),
+            None => out.push_str("null"),
+        }
+        out.push('}');
         out
     }
 
@@ -501,6 +530,27 @@ mod tests {
         s.back().unwrap();
         assert_eq!(s.vm.fw.activities.len(), 1);
         assert!(s.ui_json().contains("Tap +1"), "{}", s.ui_json());
+    }
+
+    fn world() -> Session {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/apks/world.apk")).expect("world.apk");
+        let mut s = Session::load(&bytes).unwrap_or_else(|e| panic!("load: {e}"));
+        s.launch().unwrap_or_else(|e| panic!("launch: {e}"));
+        s
+    }
+
+    #[test]
+    fn androidx_apk_skips_bundled_framework_and_shows_fragment() {
+        let mut s = world();
+        assert_eq!(s.package, "com.neko.world");
+        assert_eq!(s.label, "World Notes");
+        assert!(s.vm.classes.keys().all(|k| !k.starts_with("Landroidx/")), "bundled AndroidX was interpreted");
+        let logs = s.logs_text();
+        assert!(!logs.contains("bytecode"), "{logs}");
+        assert!(s.vm.fw.launch_note.is_none(), "{logs}");
+        assert!(s.ui_json().contains("Hello from AndroidX"), "{}", s.ui_json());
+        s.click(view_by_name(&s, "tap")).unwrap();
+        assert!(s.ui_json().contains("tapped"), "{}", s.ui_json());
     }
 
     #[test]

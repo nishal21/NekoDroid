@@ -12,6 +12,17 @@ use super::views::{self, ViewKind};
 use super::vm::{NativeCall, Vm, VmResult, pretty_class};
 use super::{jutil, widgets};
 
+pub struct XmlEv {
+    kind: u8,
+    name: String,
+    attrs: Vec<(String, String)>,
+}
+
+pub struct XmlPull {
+    events: Vec<XmlEv>,
+    pos: isize,
+}
+
 pub struct ActivityRec {
     pub obj: u32,
     pub class: Rc<str>,
@@ -95,6 +106,10 @@ pub struct FwState {
     pub adapters: Vec<(u32, u32)>,
     pub live_data: Vec<(u32, u32)>,
     pub view_models: Vec<(u32, Rc<str>, u32)>,
+    pub frag_ops: Vec<(u32, Vec<(u8, i32, u32)>)>,
+    pub xml_parsers: Vec<(u32, XmlPull)>,
+    pub launch_note: Option<String>,
+    pub compose_noted: bool,
 }
 
 impl FwState {
@@ -695,13 +710,19 @@ fn context_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
             prefs_obj(vm, &cl)
         }
         "getLayoutInflater" => inflater(vm),
+        "getAssets" => vm.heap.new_obj("Landroid/content/res/AssetManager;") as u64,
         "getSystemService" => {
-            let name = if c.param_char(0) == b'L' && c.param_types()[0] == "Ljava/lang/String;" { vm.str_of(c.obj(0))? } else { String::new() };
-            if name == "layout_inflater" {
-                inflater(vm)
+            let name = if c.param_types().first() == Some(&"Ljava/lang/Class;") {
+                match vm.heap.get(c.obj(0)).map(|o| &o.native) {
+                    Some(Native::Class(n)) => pretty_class(n),
+                    _ => String::new(),
+                }
+            } else if c.param_char(0) == b'L' {
+                vm.str_of(c.obj(0))?
             } else {
-                vm.heap.new_obj("Ljava/lang/Object;") as u64
-            }
+                String::new()
+            };
+            service_object(vm, &name)
         }
         "getPackageName" | "getOpPackageName" => {
             let p = vm.fw.package.clone();
@@ -743,7 +764,11 @@ fn context_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
             f as u64
         }
         "getTheme" => vm.heap.new_obj("Landroid/content/res/Resources$Theme;") as u64,
-        "getWindow" => vm.heap.new_obj("Landroid/view/Window;") as u64,
+        "getWindow" => {
+            let w = vm.heap.new_obj("Landroid/view/Window;");
+            vm.heap.set_field(w, Rc::from("$act"), this as u64);
+            w as u64
+        }
         "getWindowManager" => vm.heap.new_obj("Landroid/view/WindowManager;") as u64,
         "getPackageManager" => vm.heap.new_obj("Landroid/content/pm/PackageManager;") as u64,
         "getContentResolver" => vm.heap.new_obj("Landroid/content/ContentResolver;") as u64,
@@ -786,6 +811,7 @@ fn resources_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
             let vals: Vec<u64> = items.iter().map(|t| t.parse::<i32>().unwrap_or(0) as u32 as u64).collect();
             vm.heap.new_array("[I", vals) as u64
         }
+        "getXml" => xml_parser(vm, id) as u64,
         "getDisplayMetrics" => {
             let dm = vm.heap.new_obj("Landroid/util/DisplayMetrics;");
             for (k, v) in [("density", 1.0f32.to_bits() as u64), ("scaledDensity", 1.0f32.to_bits() as u64), ("widthPixels", 360), ("heightPixels", 740), ("densityDpi", 160)] {
@@ -910,6 +936,108 @@ pub fn show_dialog(vm: &mut Vm, d: u32) -> VmResult<()> {
     Ok(())
 }
 
+fn uri_text(vm: &Vm, u: u32) -> String {
+    let part = |k: &str| vm.heap.str(vm.heap.field(u, k) as u32).map(|s| s.to_string()).unwrap_or_default();
+    let scheme = part("$scheme");
+    let auth = part("$auth");
+    let path = part("$path");
+    let query = part("$query");
+    let frag = part("$frag");
+    let mut out = String::new();
+    if !scheme.is_empty() {
+        out.push_str(&scheme);
+        out.push_str("://");
+    }
+    out.push_str(&auth);
+    if !path.is_empty() {
+        if !path.starts_with('/') {
+            out.push('/');
+        }
+        out.push_str(&path);
+    }
+    if !query.is_empty() {
+        out.push('?');
+        out.push_str(&query);
+    }
+    if !frag.is_empty() {
+        out.push('#');
+        out.push_str(&frag);
+    }
+    out
+}
+
+fn fill_metrics(vm: &mut Vm, dm: u32) {
+    if dm == 0 {
+        return;
+    }
+    for (k, v) in [
+        ("density", 1.0f32.to_bits() as u64),
+        ("scaledDensity", 1.0f32.to_bits() as u64),
+        ("xdpi", 160.0f32.to_bits() as u64),
+        ("ydpi", 160.0f32.to_bits() as u64),
+        ("widthPixels", 360),
+        ("heightPixels", 740),
+        ("densityDpi", 160),
+    ] {
+        vm.heap.set_field(dm, Rc::from(k), v);
+    }
+}
+
+fn service_object(vm: &mut Vm, name: &str) -> u64 {
+    let n = name.to_ascii_lowercase();
+    if n.contains("layoutinflater") || n.contains("layout_inflater") {
+        return inflater(vm);
+    }
+    let class = if n.contains("window") {
+        "Landroid/view/WindowManager;"
+    } else if n.contains("activitymanager") || n == "activity" {
+        "Landroid/app/ActivityManager;"
+    } else if n.contains("display") {
+        "Landroid/hardware/display/DisplayManager;"
+    } else if n.contains("input_method") || n.contains("inputmethod") {
+        "Landroid/view/inputmethod/InputMethodManager;"
+    } else if n.contains("notification") {
+        "Landroid/app/NotificationManager;"
+    } else if n.contains("clipboard") {
+        "Landroid/content/ClipboardManager;"
+    } else if n.contains("connectivity") {
+        "Landroid/net/ConnectivityManager;"
+    } else if n.contains("location") {
+        "Landroid/location/LocationManager;"
+    } else if n.contains("wifi") {
+        "Landroid/net/wifi/WifiManager;"
+    } else if n.contains("sensor") {
+        "Landroid/hardware/SensorManager;"
+    } else if n.contains("power") {
+        "Landroid/os/PowerManager;"
+    } else if n.contains("alarm") {
+        "Landroid/app/AlarmManager;"
+    } else if n.contains("vibrator") {
+        "Landroid/os/Vibrator;"
+    } else if n.contains("audio") {
+        "Landroid/media/AudioManager;"
+    } else if n.contains("phone") || n.contains("telephony") {
+        "Landroid/telephony/TelephonyManager;"
+    } else if n.contains("download") {
+        "Landroid/app/DownloadManager;"
+    } else if n.contains("storage") {
+        "Landroid/os/storage/StorageManager;"
+    } else if n.contains("uimode") || n.contains("ui_mode") {
+        "Landroid/app/UiModeManager;"
+    } else if n.contains("accessibility") {
+        "Landroid/view/accessibility/AccessibilityManager;"
+    } else if n.contains("keyguard") {
+        "Landroid/app/KeyguardManager;"
+    } else if n.contains("jobscheduler") || n.contains("job_scheduler") {
+        "Landroid/app/job/JobScheduler;"
+    } else if n.contains("search") {
+        "Landroid/app/SearchManager;"
+    } else {
+        "Ljava/lang/Object;"
+    };
+    vm.heap.new_obj(class) as u64
+}
+
 pub fn call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
     let class = c.class.clone();
     let n = &*c.name;
@@ -986,6 +1114,39 @@ pub fn call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
         }
     }
     match &*class {
+        "Landroid/view/Window;" | "Lcom/android/internal/policy/PhoneWindow;" => {
+            return Ok(Some(match n {
+                "getDecorView" => {
+                    let act = vm.heap.field(this, "$act") as u32;
+                    let act = if act == 0 { vm.fw.top_activity() } else { act };
+                    let root = vm.fw.activities.iter().find(|a| a.obj == act).map(|a| a.content).unwrap_or(0);
+                    if root != 0 { root as u64 } else { views::new_view(vm, "Landroid/widget/FrameLayout;") as u64 }
+                }
+                "getContext" => vm.fw.top_activity() as u64,
+                "setStatusBarColor" | "setNavigationBarColor" | "setNavigationBarDividerColor" | "addFlags" | "clearFlags" | "setFlags"
+                | "setSoftInputMode" | "setLayout" | "setBackgroundDrawable" | "setBackgroundDrawableResource" | "requestFeature" | "setTitle" => 0,
+                _ => return Ok(None),
+            }));
+        }
+        "Landroid/view/WindowManager;" => {
+            return Ok(Some(match n {
+                "getDefaultDisplay" => vm.heap.new_obj("Landroid/view/Display;") as u64,
+                "addView" | "updateViewLayout" | "removeView" | "removeViewImmediate" => 0,
+                _ => return Ok(None),
+            }));
+        }
+        "Landroid/view/Display;" => {
+            return Ok(Some(match n {
+                "getMetrics" | "getRealMetrics" => {
+                    fill_metrics(vm, c.obj(0));
+                    0
+                }
+                "getWidth" => 360,
+                "getHeight" => 740,
+                "getRotation" => 0,
+                _ => return Ok(None),
+            }));
+        }
         "Landroid/content/res/Resources;" => return resources_call(vm, c),
         "Landroid/widget/Toast;" => {
             return Ok(Some(match n {
@@ -1029,11 +1190,72 @@ pub fn call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
             }
             return Ok(Some(0));
         }
+        "Landroid/net/Uri$Builder;" => {
+            let tag = match n {
+                "scheme" => "$scheme",
+                "authority" | "encodedAuthority" | "opaquePart" => "$auth",
+                "path" | "encodedPath" | "appendPath" | "appendEncodedPath" => "$path",
+                "query" | "encodedQuery" | "appendQueryParameter" => "$query",
+                "fragment" | "encodedFragment" => "$frag",
+                _ => "",
+            };
+            if !tag.is_empty() {
+                if n == "appendPath" || n == "appendEncodedPath" {
+                    let prev = vm.str_of(vm.heap.field(this, "$path") as u32).unwrap_or_default();
+                    let extra = vm.str_of(c.obj(0)).unwrap_or_default();
+                    let joined = if prev.is_empty() { format!("/{extra}") } else { format!("{prev}/{extra}") };
+                    let h = s(vm, &joined);
+                    vm.heap.set_field(this, Rc::from("$path"), h);
+                } else if c.param_count() > 0 && c.param_char(0) == b'L' {
+                    vm.heap.set_field(this, Rc::from(tag), c.obj(0) as u64);
+                }
+                return Ok(Some(this as u64));
+            }
+            if n == "build" || n == "toString" {
+                let u = if n == "build" { vm.heap.new_obj("Landroid/net/Uri;") } else { this };
+                for k in ["$scheme", "$auth", "$path", "$query", "$frag"] {
+                    vm.heap.set_field(u, Rc::from(k), vm.heap.field(this, k));
+                }
+                let text = uri_text(vm, u);
+                let h = s(vm, &text);
+                vm.heap.set_field(u, Rc::from("$s"), h);
+                return Ok(Some(if n == "build" { u as u64 } else { h }));
+            }
+            return Ok(None);
+        }
         "Landroid/net/Uri;" => {
-            return Ok(Some(match n {
-                "toString" | "getPath" | "getHost" | "getScheme" => vm.heap.field(this, "$s"),
-                _ => return Ok(None),
-            }));
+            let part = match n {
+                "getScheme" => "$scheme",
+                "getAuthority" | "getHost" | "getEncodedAuthority" => "$auth",
+                "getPath" | "getEncodedPath" => "$path",
+                "getQuery" | "getEncodedQuery" => "$query",
+                "getFragment" | "getEncodedFragment" => "$frag",
+                "toString" => "$s",
+                _ => "",
+            };
+            if part == "$s" || n == "toString" {
+                let cur = vm.heap.field(this, "$s") as u32;
+                if cur != 0 {
+                    return Ok(Some(cur as u64));
+                }
+                let text = uri_text(vm, this);
+                return Ok(Some(s(vm, &text)));
+            }
+            if !part.is_empty() {
+                let cur = vm.heap.field(this, part) as u32;
+                if cur != 0 {
+                    return Ok(Some(cur as u64));
+                }
+                return Ok(Some(s(vm, "")));
+            }
+            if n == "buildUpon" {
+                let b = vm.heap.new_obj("Landroid/net/Uri$Builder;");
+                for k in ["$scheme", "$auth", "$path", "$query", "$frag"] {
+                    vm.heap.set_field(b, Rc::from(k), vm.heap.field(this, k));
+                }
+                return Ok(Some(b as u64));
+            }
+            return Ok(None);
         }
         "Ljava/util/UUID;" | "Ljava/io/File;" if n == "toString" || n == "getAbsolutePath" || n == "getPath" => return Ok(Some(vm.heap.field(this, "$s"))),
         "Landroid/app/AlertDialog;" | "Landroidx/appcompat/app/AlertDialog;" | "Landroid/app/Dialog;" => {
@@ -1117,7 +1339,252 @@ pub fn call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
             return Ok(Some(1));
         }
     }
+    if let Some(v) = stream_call(vm, c)? {
+        return Ok(Some(v));
+    }
+    if let Some(v) = xml_call(vm, c)? {
+        return Ok(Some(v));
+    }
     widgets::other_call(vm, c)
+}
+
+fn flatten_xml(el: &super::binxml::XmlElement, out: &mut Vec<XmlEv>) {
+    if !el.name.is_empty() {
+        let attrs = el.attrs.iter().map(|a| (a.name.clone(), a.raw.clone().unwrap_or_default())).collect();
+        out.push(XmlEv { kind: 2, name: el.name.clone(), attrs });
+    }
+    for child in &el.children {
+        flatten_xml(child, out);
+    }
+    if !el.name.is_empty() {
+        out.push(XmlEv { kind: 3, name: el.name.clone(), attrs: Vec::new() });
+    }
+}
+
+fn xml_parser(vm: &mut Vm, id: u32) -> u32 {
+    let mut events = Vec::new();
+    if let Some(path) = vm.fw.res.file_path(id, false) {
+        if let Some(bytes) = vm.fw.read_file(&path) {
+            if let Ok(root) = super::binxml::parse_axml(&bytes) {
+                flatten_xml(&root, &mut events);
+            }
+        }
+    }
+    let p = vm.heap.new_obj("Landroid/content/res/XmlResourceParser;");
+    vm.fw.xml_parsers.push((p, XmlPull { events, pos: -1 }));
+    p
+}
+
+fn xml_event(pull: &XmlPull) -> u64 {
+    if pull.pos < 0 {
+        0
+    } else if (pull.pos as usize) >= pull.events.len() {
+        1
+    } else {
+        pull.events[pull.pos as usize].kind as u64
+    }
+}
+
+fn xml_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
+    let class = &*c.class;
+    if !class.ends_with("XmlResourceParser;") && !class.ends_with("XmlPullParser;") {
+        return Ok(None);
+    }
+    let this = c.this();
+    let n = &*c.name;
+    if !vm.fw.xml_parsers.iter().any(|(id, _)| *id == this) {
+        return Ok(Some(match n {
+            "next" | "nextTag" | "nextToken" | "getEventType" => 1,
+            "getAttributeCount" => 0,
+            _ => 0,
+        }));
+    }
+    if n == "next" || n == "nextToken" || n == "nextTag" {
+        if let Some((_, pull)) = vm.fw.xml_parsers.iter_mut().find(|(id, _)| *id == this) {
+            if pull.pos < 0 || (pull.pos as usize) < pull.events.len() {
+                pull.pos += 1;
+            }
+            return Ok(Some(xml_event(pull)));
+        }
+    }
+    let (_kind, name, attrs) = vm
+        .fw
+        .xml_parsers
+        .iter()
+        .find(|(id, _)| *id == this)
+        .and_then(|(_, pull)| {
+            if pull.pos < 0 {
+                return None;
+            }
+            pull.events.get(pull.pos as usize).map(|e| (e.kind, e.name.clone(), e.attrs.clone()))
+        })
+        .unwrap_or((1, String::new(), Vec::new()));
+    Ok(Some(match n {
+        "getEventType" => vm.fw.xml_parsers.iter().find(|(id, _)| *id == this).map(|(_, p)| xml_event(p)).unwrap_or(1),
+        "getName" => s(vm, &name),
+        "getAttributeCount" => attrs.len() as u64,
+        "getAttributeName" => s(vm, attrs.get(c.int(0) as usize).map(|(n, _)| n.as_str()).unwrap_or("")),
+        "getAttributeValue" => {
+            let val = if c.param_char(0) == b'I' {
+                attrs.get(c.int(0) as usize).map(|(_, v)| v.clone())
+            } else {
+                let want = vm.str_of(c.obj(if c.param_count() > 1 { 1 } else { 0 }))?;
+                attrs.iter().find(|(n, _)| n == &want).map(|(_, v)| v.clone())
+            };
+            match val {
+                Some(v) => s(vm, &v),
+                None => 0,
+            }
+        }
+        "getText" => 0,
+        _ => return Ok(None),
+    }))
+}
+
+fn stream_src(vm: &Vm, this: u32) -> u32 {
+    let src = vm.heap.field(this, "$src") as u32;
+    if src != 0 { src } else { this }
+}
+
+fn stream_remaining(vm: &Vm, this: u32) -> i32 {
+    let src = stream_src(vm, this);
+    match vm.heap.get(src).map(|o| &o.native) {
+        Some(Native::Stream { data, pos }) => data.len().saturating_sub(*pos) as i32,
+        _ => 0,
+    }
+}
+
+fn read_byte(vm: &mut Vm, this: u32) -> i32 {
+    let src = stream_src(vm, this);
+    let Some(o) = vm.heap.get_mut(src) else { return -1 };
+    let Native::Stream { data, pos } = &mut o.native else { return -1 };
+    if *pos >= data.len() {
+        return -1;
+    }
+    let b = data[*pos];
+    *pos += 1;
+    b as i32
+}
+
+fn read_line(vm: &mut Vm, this: u32) -> VmResult<u64> {
+    let src = stream_src(vm, this);
+    let text = {
+        let Some(o) = vm.heap.get_mut(src) else { return Ok(0) };
+        let Native::Stream { data, pos } = &mut o.native else { return Ok(0) };
+        if *pos >= data.len() {
+            return Ok(0);
+        }
+        let start = *pos;
+        let mut end = start;
+        while end < data.len() && data[end] != b'\n' {
+            end += 1;
+        }
+        let mut line_end = end;
+        if line_end > start && data[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        *pos = if end < data.len() { end + 1 } else { end };
+        String::from_utf8_lossy(&data[start..line_end]).into_owned()
+    };
+    Ok(s(vm, &text))
+}
+
+fn take_bytes(vm: &mut Vm, this: u32, n: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let b = read_byte(vm, this);
+        if b < 0 {
+            break;
+        }
+        out.push(b as u8);
+    }
+    out
+}
+
+fn open_asset(vm: &mut Vm, path: &str) -> VmResult<u64> {
+    let clean = path.trim_start_matches('/');
+    let data = vm.fw.read_file(&format!("assets/{clean}")).or_else(|| vm.fw.read_file(clean));
+    let Some(data) = data else {
+        return Err(vm.throw_new("Ljava/io/FileNotFoundException;", path));
+    };
+    let class = vm.heap.intern_class("Ljava/io/ByteArrayInputStream;");
+    Ok(vm.heap.alloc(class, Native::Stream { data: Rc::new(data), pos: 0 }) as u64)
+}
+
+fn stream_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
+    let class = &*c.class;
+    if class == "Landroid/content/res/AssetManager;" {
+        return Ok(Some(match &*c.name {
+            "open" | "openNonAsset" => {
+                let path = vm.str_of(c.obj(0))?;
+                open_asset(vm, &path)?
+            }
+            "list" => vm.heap.new_array("[Ljava/lang/String;", Vec::new()) as u64,
+            _ => return Ok(None),
+        }));
+    }
+    if !class.contains("InputStream") && !class.ends_with("Reader;") {
+        return Ok(None);
+    }
+    let this = c.this();
+    let n = &*c.name;
+    if n == "<init>" {
+        if class.ends_with("ByteArrayInputStream;") && c.param_char(0) == b'[' {
+            let raw = vm.heap.array(c.obj(0)).cloned().unwrap_or_default();
+            let data: Vec<u8> = raw.into_iter().map(|b| b as u8).collect();
+            if let Some(o) = vm.heap.get_mut(this) {
+                o.native = Native::Stream { data: Rc::new(data), pos: 0 };
+            }
+        } else if class.ends_with("StringReader;") {
+            let text = vm.str_of(c.obj(0)).unwrap_or_default();
+            if let Some(o) = vm.heap.get_mut(this) {
+                o.native = Native::Stream { data: Rc::new(text.into_bytes()), pos: 0 };
+            }
+        } else if c.param_count() > 0 && c.param_char(0) == b'L' {
+            let arg = c.obj(0);
+            let inner = vm.heap.field(arg, "$src");
+            let src = if inner != 0 { inner } else { arg as u64 };
+            vm.heap.set_field(this, Rc::from("$src"), src);
+        }
+        return Ok(Some(0));
+    }
+    Ok(Some(match n {
+        "read" => {
+            if c.param_count() == 0 || c.param_char(0) != b'[' {
+                read_byte(vm, this) as u32 as u64
+            } else {
+                let arr = c.obj(0);
+                let off = if c.param_count() > 1 { c.int(1).max(0) as usize } else { 0 };
+                let want = if c.param_count() > 2 {
+                    c.int(2).max(0) as usize
+                } else {
+                    vm.heap.array(arr).map(|a| a.len().saturating_sub(off)).unwrap_or(0)
+                };
+                let got = take_bytes(vm, this, want);
+                if got.is_empty() && stream_remaining(vm, this) == 0 {
+                    -1i32 as u32 as u64
+                } else {
+                    if let Some(a) = vm.heap.array_mut(arr) {
+                        for (i, b) in got.iter().enumerate() {
+                            if off + i < a.len() {
+                                a[off + i] = *b as u64;
+                            }
+                        }
+                    }
+                    got.len() as u64
+                }
+            }
+        }
+        "readLine" => read_line(vm, this)?,
+        "close" | "mark" | "reset" => 0,
+        "skip" => {
+            let n = c.long(0).max(0) as usize;
+            take_bytes(vm, this, n).len() as u64
+        }
+        "available" => stream_remaining(vm, this) as u32 as u64,
+        "ready" => (stream_remaining(vm, this) > 0) as u64,
+        _ => return Ok(None),
+    }))
 }
 
 fn handler_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
@@ -1454,7 +1921,46 @@ fn static_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
             r.to_bits() as u64
         }
         "Landroid/os/Build$VERSION;" | "Landroid/os/Build;" => return Ok(None),
-        "Lkotlin/jvm/internal/Intrinsics;" => return Ok(None),
+        "Landroid/net/Uri;" if n == "parse" || n == "withAppendedPath" => {
+            if n == "parse" {
+                let text = vm.str_of(c.obj(0))?;
+                let u = vm.heap.new_obj("Landroid/net/Uri;");
+                let h = s(vm, &text);
+                vm.heap.set_field(u, Rc::from("$s"), h);
+                if let Some((scheme, rest)) = text.split_once("://") {
+                    let hs = s(vm, scheme);
+                    vm.heap.set_field(u, Rc::from("$scheme"), hs);
+                    let (auth, path) = rest.split_once('/').map(|(a, p)| (a, format!("/{p}"))).unwrap_or((rest, String::new()));
+                    let (auth, query) = auth.split_once('?').unwrap_or((auth, ""));
+                    let ha = s(vm, auth);
+                    vm.heap.set_field(u, Rc::from("$auth"), ha);
+                    if !path.is_empty() {
+                        let hp = s(vm, &path);
+                        vm.heap.set_field(u, Rc::from("$path"), hp);
+                    }
+                    if !query.is_empty() {
+                        let hq = s(vm, query);
+                        vm.heap.set_field(u, Rc::from("$query"), hq);
+                    }
+                }
+                return Ok(Some(u as u64));
+            }
+            let base = c.obj(0);
+            let extra = vm.str_of(c.obj(1))?;
+            let u = vm.heap.new_obj("Landroid/net/Uri;");
+            for k in ["$scheme", "$auth", "$query", "$frag"] {
+                vm.heap.set_field(u, Rc::from(k), vm.heap.field(base, k));
+            }
+            let prev = vm.str_of(vm.heap.field(base, "$path") as u32).unwrap_or_default();
+            let joined = if prev.ends_with('/') { format!("{prev}{extra}") } else { format!("{prev}/{extra}") };
+            let hp = s(vm, &joined);
+            vm.heap.set_field(u, Rc::from("$path"), hp);
+            let text = uri_text(vm, u);
+            let hs = s(vm, &text);
+            vm.heap.set_field(u, Rc::from("$s"), hs);
+            return Ok(Some(u as u64));
+        }
+        "Landroid/view/LayoutInflater;" if n == "from" => return Ok(Some(inflater(vm))),
         _ => return widgets::static_call(vm, c),
     }))
 }
@@ -1472,6 +1978,32 @@ pub fn get_static(vm: &mut Vm, class: &str, name: &str) -> VmResult<Option<u64>>
             t as u64
         }
         ("Ljava/util/Locale;", _) => vm.heap.new_obj("Ljava/util/Locale;") as u64,
+        ("Landroid/app/Activity;", "RESULT_OK") => -1i32 as u32 as u64,
+        ("Landroid/app/Activity;", "RESULT_CANCELED") => 0,
+        ("Landroid/app/Activity;", "RESULT_FIRST_USER") => 1,
+        ("Landroid/content/Context;", "LAYOUT_INFLATER_SERVICE") => s(vm, "layout_inflater"),
+        ("Landroid/content/Context;", "WINDOW_SERVICE") => s(vm, "window"),
+        ("Landroid/content/Context;", "ACTIVITY_SERVICE") => s(vm, "activity"),
+        ("Landroid/content/Context;", "INPUT_METHOD_SERVICE") => s(vm, "input_method"),
+        ("Landroid/content/Context;", "NOTIFICATION_SERVICE") => s(vm, "notification"),
+        ("Landroid/content/Context;", "CONNECTIVITY_SERVICE") => s(vm, "connectivity"),
+        ("Landroid/content/Context;", "CLIPBOARD_SERVICE") => s(vm, "clipboard"),
+        ("Landroid/content/Context;", "LOCATION_SERVICE") => s(vm, "location"),
+        ("Landroid/content/Context;", "WIFI_SERVICE") => s(vm, "wifi"),
+        ("Landroid/content/Context;", "SENSOR_SERVICE") => s(vm, "sensor"),
+        ("Landroid/content/Context;", "POWER_SERVICE") => s(vm, "power"),
+        ("Landroid/content/Context;", "ALARM_SERVICE") => s(vm, "alarm"),
+        ("Landroid/content/Context;", "SEARCH_SERVICE") => s(vm, "search"),
+        ("Landroid/content/Context;", "VIBRATOR_SERVICE") => s(vm, "vibrator"),
+        ("Landroid/content/Context;", "AUDIO_SERVICE") => s(vm, "audio"),
+        ("Landroid/content/Context;", "TELEPHONY_SERVICE") => s(vm, "phone"),
+        ("Landroid/content/Context;", "DOWNLOAD_SERVICE") => s(vm, "download"),
+        ("Landroid/content/Context;", "STORAGE_SERVICE") => s(vm, "storage"),
+        ("Landroid/content/Context;", "UI_MODE_SERVICE") => s(vm, "uimode"),
+        ("Landroid/content/Context;", "ACCESSIBILITY_SERVICE") => s(vm, "accessibility"),
+        ("Landroid/content/Context;", "KEYGUARD_SERVICE") => s(vm, "keyguard"),
+        ("Landroid/content/Context;", "JOB_SCHEDULER_SERVICE") => s(vm, "jobscheduler"),
+        ("Landroid/content/Context;", "DISPLAY_SERVICE") => s(vm, "display"),
         _ => return Ok(None),
     }))
 }

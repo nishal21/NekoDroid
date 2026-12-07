@@ -963,7 +963,23 @@ async function main() {
         input.style.width = '100%';
         el.appendChild(input);
       } else if (n.k === 'web') {
-        el.textContent = n.url || n.html || '';
+        if (n.html) {
+          const frame = document.createElement('iframe');
+          frame.className = 'apk-web';
+          frame.sandbox = 'allow-scripts allow-forms';
+          frame.srcdoc = n.html;
+          frame.title = n.url || 'WebView';
+          el.appendChild(frame);
+        } else if (n.url && /^https?:\/\//.test(n.url) && !n.url.includes('://localhost')) {
+          const frame = document.createElement('iframe');
+          frame.className = 'apk-web';
+          frame.sandbox = 'allow-scripts allow-forms allow-popups';
+          frame.src = n.url;
+          frame.title = n.url;
+          el.appendChild(frame);
+        } else {
+          el.textContent = n.url || '';
+        }
       }
       if ((n.click || n.k === 'button' || n.k === 'imagebutton') && n.k !== 'check' && n.k !== 'switch' && n.k !== 'radio' && n.k !== 'edit') {
         el.style.cursor = 'pointer';
@@ -984,14 +1000,16 @@ async function main() {
         addLog(`UI json: ${e}`, 'system');
         return;
       }
-      if (ui.error) {
-        addLog(ui.error, 'system');
-        return;
-      }
       canvas.hidden = true;
       apkStage.hidden = false;
       apkTitle.textContent = ui.title || ui.label || ui.package || '';
       apkBody.replaceChildren();
+      if (ui.error) {
+        const banner = document.createElement('div');
+        banner.className = 'apk-error';
+        banner.textContent = ui.error;
+        apkBody.appendChild(banner);
+      }
       if (ui.root) apkBody.appendChild(renderNode(ui.root));
       const old = apkBody.querySelectorAll('.apk-toast, .apk-dialog-back');
       old.forEach((n) => n.remove());
@@ -1054,13 +1072,14 @@ async function main() {
         return;
       }
       addLog(`${name}: ${get_apk_info()}`, 'info');
-      if (!launch_apk()) {
-        addLog('Launch failed', 'system');
-        return;
+      const launched = launch_apk();
+      try {
+        run_dalvik_batch(1);
+      } catch (e) {
+        addLog(String(e), 'system');
       }
-      run_dalvik_batch(1);
       paint(apk_ui());
-      addLog(`Running ${name}`, 'success');
+      addLog(launched ? `Running ${name}` : `Launch failed for ${name}`, launched ? 'success' : 'system');
     };
 
     const readApk = (file: File) => {
@@ -1082,12 +1101,10 @@ async function main() {
     });
     document.getElementById('btn-run-apk')!.addEventListener('click', () => {
       try {
-        if (!launch_apk()) {
-          addLog('Launch failed — load an APK first', 'system');
-          return;
-        }
+        const launched = launch_apk();
         run_dalvik_batch(1);
         paint(apk_ui());
+        if (!launched) addLog('Launch failed — showing whatever opened', 'system');
       } catch (e) {
         addLog(`APK run error: ${e}`, 'system');
       }
