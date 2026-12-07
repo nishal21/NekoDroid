@@ -59,20 +59,54 @@ pub fn handle(vm: &mut Vm, action: &str) {
 pub fn submit_sign_in(vm: &mut Vm) {
     let pane = vm.fw.compose_pane;
     let fields = edits(vm, pane);
-    let username = fields.first().map(|h| view_text(vm, *h)).unwrap_or_default();
-    let password = fields.get(1).map(|h| view_text(vm, *h)).unwrap_or_default();
-    let message = if username.is_empty() || password.is_empty() {
-        "Enter a username and a password.".to_string()
+    let outcome = if vm.fw.atsu_ticket.is_empty() {
+        let username = fields.first().map(|h| view_text(vm, *h)).unwrap_or_default();
+        let password = fields.get(1).map(|h| view_text(vm, *h)).unwrap_or_default();
+        if username.is_empty() || password.is_empty() {
+            Auth::Msg("Enter a username and a password.".to_string())
+        } else {
+            login(vm, &username, &password)
+        }
     } else {
-        login(vm, &username, &password)
+        let code = fields
+            .iter()
+            .rev()
+            .find(|h| vm.heap.view(**h).is_some_and(|n| n.hint == "Code"))
+            .map(|h| view_text(vm, *h))
+            .unwrap_or_default();
+        if code.is_empty() {
+            Auth::Msg("Enter the code from your authenticator.".to_string())
+        } else {
+            login_code(vm, &code)
+        }
     };
-    vm.fw.compose_parent = pane;
-    add_text(vm, &message, 15.0);
+    match outcome {
+        Auth::In { name } => {
+            vm.fw.atsu_user = name;
+            vm.fw.atsu_ticket.clear();
+            vm.fw.atsu_note = 0;
+            pop(vm);
+        }
+        Auth::Code => {
+            vm.fw.compose_parent = pane;
+            if !edits(vm, pane).iter().any(|h| vm.heap.view(*h).is_some_and(|n| n.hint == "Code")) {
+                add_field(vm, "Code", false);
+            }
+            show_note(vm, "Enter the code from your authenticator.");
+        }
+        Auth::Msg(text) => show_note(vm, &text),
+    }
     vm.fw.ui_dirty = true;
 }
 
 pub fn profile_row(vm: &mut Vm) {
-    if vm.fw.package != "moe.atsu" || !vm.fw.atsu_stack.is_empty() {
+    let class = vm.heap.class_of(vm.fw.compose_tab).map(|c| c.to_string()).unwrap_or_default();
+    if vm.fw.package != "moe.atsu" || !vm.fw.atsu_stack.is_empty() || !class.ends_with("ProfileTab;") {
+        return;
+    }
+    if !vm.fw.atsu_user.is_empty() {
+        vm.fw.compose_parent = vm.fw.compose_pane;
+        add_text(vm, &vm.fw.atsu_user.clone(), 18.0);
         return;
     }
     let view = views::new_view(vm, "Landroid/widget/Button;");
@@ -88,6 +122,7 @@ pub fn profile_row(vm: &mut Vm) {
 }
 
 fn show_current(vm: &mut Vm) {
+    vm.steps = 0;
     let top = vm.fw.atsu_stack.last().map(|s| s.to_string());
     match top.as_deref() {
         None => {
@@ -274,22 +309,100 @@ fn draw_sign_in(vm: &mut Vm) {
     }
 }
 
-fn login(_vm: &mut Vm, username: &str, password: &str) -> String {
+enum Auth {
+    In { name: String },
+    Code,
+    Msg(String),
+}
+
+fn login(vm: &mut Vm, username: &str, password: &str) -> Auth {
     let body = format!("username={}&password={}", form_escape(username), form_escape(password));
     let Some(raw) = hosthttp::post("https://atsu.moe/api/auth/login", &body, "application/x-www-form-urlencoded") else {
-        return "Couldn't reach Atsumaru.".to_string();
+        return Auth::Msg("Couldn't reach Atsumaru.".to_string());
     };
-    if raw.contains("\"me\":{") {
-        return "Signed in.".to_string();
+    read_login(vm, &raw)
+}
+
+fn login_code(vm: &mut Vm, code: &str) -> Auth {
+    let ticket = vm.fw.atsu_ticket.clone();
+    let body = format!("{{\"ticket\":\"{}\",\"code\":\"{}\"}}", json_escape(&ticket), json_escape(code));
+    let Some(raw) = hosthttp::post("https://atsu.moe/api/auth/login/totp", &body, "application/json") else {
+        return Auth::Msg("Couldn't reach Atsumaru.".to_string());
+    };
+    read_login(vm, &raw)
+}
+
+fn read_login(vm: &mut Vm, raw: &str) -> Auth {
+    if let Some(me) = object_after(raw, "me") {
+        if me.starts_with('{') {
+            vm.fw.atsu_ticket.clear();
+            return Auth::In { name: display_name(&me) };
+        }
     }
-    let err = json_string(&raw, "error");
+    let err = json_string(raw, "error");
     if !err.is_empty() {
-        return err;
+        return Auth::Msg(err);
+    }
+    let ticket = json_string(raw, "ticket");
+    if !ticket.is_empty() {
+        vm.fw.atsu_ticket = ticket;
+        return Auth::Code;
+    }
+    if json_string(raw, "status") == "totp" {
+        return Auth::Code;
     }
     if raw.is_empty() {
-        return "Couldn't reach Atsumaru.".to_string();
+        return Auth::Msg("Couldn't reach Atsumaru.".to_string());
     }
-    "Sign in failed.".to_string()
+    Auth::Msg("Sign in failed.".to_string())
+}
+
+fn display_name(me: &str) -> String {
+    for key in ["username", "name", "displayName"] {
+        let value = json_string(me, key);
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    "Signed in".to_string()
+}
+
+fn show_note(vm: &mut Vm, text: &str) {
+    let pane = vm.fw.compose_pane;
+    let note = vm.fw.atsu_note;
+    if note != 0 && vm.heap.view(note).is_some() {
+        if let Some(n) = vm.heap.view_mut(note) {
+            n.text = text.to_string();
+        }
+        return;
+    }
+    vm.fw.compose_parent = pane;
+    let view = views::new_view(vm, "Landroid/widget/TextView;");
+    if let Some(n) = vm.heap.view_mut(view) {
+        n.text = text.to_string();
+        n.text_size = 15.0;
+        n.text_color = Some(0xff_ec_e6_f0);
+        n.width = MATCH;
+        n.padding = [0.0, 6.0, 0.0, 3.0];
+        n.title = "atsu-note".to_string();
+    }
+    views::add_child(vm, pane, view);
+    vm.fw.atsu_note = view;
+}
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn clear_pane(vm: &mut Vm) {

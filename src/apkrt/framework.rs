@@ -125,6 +125,11 @@ pub struct FwState {
     /// Series, chapter, and sign-in pages pushed over the current tab.
     pub atsu_stack: Vec<Rc<str>>,
     pub atsu_inputs: u32,
+    /// Login answer that still needs an authenticator code.
+    pub atsu_ticket: String,
+    /// Name from a successful login, empty when signed out.
+    pub atsu_user: String,
+    pub atsu_note: u32,
 }
 
 impl FwState {

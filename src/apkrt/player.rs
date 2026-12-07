@@ -447,6 +447,7 @@ impl Session {
     }
 
     fn dispatch_click(&mut self, handle: u32) -> VmResult<()> {
+        self.vm.steps = 0;
         let Some(kind) = self.vm.heap.view(handle).map(|v| v.kind) else {
             return Ok(());
         };
@@ -464,7 +465,9 @@ impl Session {
             let v = self.vm.heap.view(handle);
             (v.map(|n| n.on_click).unwrap_or(0), v.and_then(|n| n.xml_onclick.clone()), self.vm.fw.top_activity())
         };
-        if listener != 0 {
+        if let Some(name) = xml.as_deref().filter(|name| name.starts_with("atsu-")) {
+            super::series::handle(&mut self.vm, name);
+        } else if listener != 0 {
             let sign_in = self.vm.heap.class_of(listener).is_some_and(|c| c.contains("SignInScreen"));
             if self.vm.has_app_method(listener, "invoke()Ljava/lang/Object;") {
                 if let Err(err) = self.vm.call_virtual(listener, "invoke()Ljava/lang/Object;", &[]) {
@@ -483,9 +486,7 @@ impl Session {
                 self.vm.call_virtual(listener, "onClick(Landroid/view/View;)V", &[handle])?;
             }
         } else if let Some(name) = xml {
-            if name.starts_with("atsu-") {
-                super::series::handle(&mut self.vm, &name);
-            } else if let Some(class) = name.strip_prefix("compose-tab:") {
+            if let Some(class) = name.strip_prefix("compose-tab:") {
                 self.vm.fw.atsu_stack.clear();
                 super::compose::show_tab(&mut self.vm, class)?;
             } else if act != 0 {

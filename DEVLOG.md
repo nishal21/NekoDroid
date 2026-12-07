@@ -2557,4 +2557,115 @@ char* msg = "Application started";
 - Hard-reload `http://localhost:5173/?v=atsu84`. A tab that says "Relaunch to update" is the old wasm and still shows the text-only library.
 - Open `atsu-arm64-v8a.apk`. Library should show the beta card and the cover rows. Explore should still show Search series.
 
+---
+
+## Session 83 — A cover opens the series, a chapter, and sign-in
+
+### Result
+- A cover tap ran the Compose click listener and then redrew the library. The poster lists were marked already drawn, so that redraw had no covers. An `atsu-` marker is handled first. A new tab pass clears that mark, so Library still has its rails after Back.
+- The series page uses the depth-1 title. Into Your Dreams is "Into Your Dreams", Comic, then Chapter 3, 2, and 1. Chapter 3 stacks the page images; the first page is the beach cover. Back returns to the chapter list, then to Hot Arrivals with 36 covers.
+- Gotōbun no Hanayome: Shunkashūtō opens as Novel. Chapter 14 is text, starting "I was dreaming."
+- Sign in is only on Profile. The form is the app's: "Sign in to Atsumaru", Username or email, Password, Login. A wrong password is posted as form fields and the phone shows "Invalid username or password" once.
+- Browser, `atsu-arm64-v8a.apk`, `http://localhost:5173/?v=atsu91`. Title Atsumaru. Player tests stayed 3. Wasm was rebuilt.
+
+### Still out of reach
+- The series and the reader are views filled from the public API, in the app's phone. They are not `MangaPageScreen` and not the Readium novel reader. Sign-in posts beside OkHttp; `LaunchedEffect` and `libconscrypt_jni.so` still do not run.
+- No real account was used. Bookmarks stay empty until a `token` cookie exists. History, Chats, and Settings are still labels.
+- This does not make every APK run.
+
+### Next
+- Hard-reload `http://localhost:5173/?v=atsu91`. A tab that says "Relaunch to update" is the old wasm: a cover tap redraws a library with no covers.
+- Open `atsu-arm64-v8a.apk`. Tap Into Your Dreams, then Chapter 3. Back twice should show Hot Arrivals again. Profile, then Sign in, is the form.
+
+---
+
+## Session 84 — Sign-in shows the server's answer once
+
+### Result
+- Each Login tap appended another "Sign in failed." The login answer is `status`, `error`, `me`, and `ticket`. `me` is read as an object even with a space after the colon. A ticket switches the form to an authenticator code and posts JSON to `/api/auth/login/totp`. A `me` object leaves the screen and puts the username on Profile.
+- The field caption is drawn before the box. The status line is replaced, not stacked.
+- Browser, `atsu-arm64-v8a.apk`, `http://localhost:5173/?v=atsu92`. Username `nobody` and a wrong password, clicked twice: the phone shows "Invalid username or password" once. Wasm was rebuilt.
+
+### Still out of reach
+- This post is still beside OkHttp. The app's own attempt coroutine does not run, so the screen is not the app's error slot. `LaunchedEffect` and `libconscrypt_jni.so` still do not run.
+- No real account was used. Bookmarks stay empty until a `token` cookie exists.
+- This does not make every APK run.
+
+### Next
+- Hard-reload `http://localhost:5173/?v=atsu92`. A tab that says "Relaunch to update" still stacks "Sign in failed."
+- Profile, Sign in, then Login. A wrong password is one line from the server. A second step asks for the code.
+
+---
+
+## Session 85 — Large APKs load, and Bim! opens
+
+### Result
+- The page refused an APK over 32 MiB. `bim.app_1700.apk` is 64,962,960 bytes. The cap is now 512 MiB in the page and in `load_apk`.
+- Bim! then died in `AppActivity.onCreate` because PostHog read a null lifecycle and Kotlin's null check indexed an empty stack trace. A missing `androidx/lifecycle` field is filled in, and `Thread.getStackTrace` returns one frame.
+- A child that is not a view is `null` in the UI json. Painting skipped that node and then threw, so the phone stayed blank. Null children are skipped.
+- Browser, `?v=bim3`. Title Bim!, no error banner, package `bim.app`, 1342 classes, three views (two frames and a field). Player tests stayed 3. Wasm was rebuilt.
+
+### Still out of reach
+- The game is Axmol. The pictures are drawn by `lib/arm64-v8a/libbim.so`, which is not executed. The phone is the activity's empty surface.
+- 512 MiB is the browser cap. A bigger file is still refused. This does not make every APK run.
+
+### Next
+- Hard-reload `http://localhost:5173/?v=bim3` and open `bim.app_1700.apk`. The old page still says the file is too large.
+- Expect the title Bim! and a blank surface. The native library is the remaining wall.
+
+---
+
+## Session 86 — Bim! local match
+
+### Result
+- `libbim.so` is Axmol. It is not executed. For package `bim.app`, the phone draws a local match from the APK's sprite sheets (`src/bim.ts`).
+- Arena is 13 by 15, the same size as the open-source game. Crates fill most free cells. A bomb waits 3 seconds, then the flame lasts 0.8 seconds. Broken crates can leave an extra bomb or a longer blast.
+- Two players. Blue: WASD or the pad, Space or the bomb button. Red: arrow keys and Enter. Last one standing wins. Again starts another match.
+- Browser, `?v=bim12`, `bim.app_1700.apk`. The arena shows the APK art. Holding right moved player 1 from x 1.50 to 2.70. The bomb button left one bomb. No error banner. This is TypeScript, so wasm was not rebuilt.
+
+### Still out of reach
+- Online matchmaking, the real client, and `libbim.so` do not run. There is no server connection.
+- This does not make every APK run.
+
+### Next
+- Hard-reload `http://localhost:5173/?v=bim12` and open `bim.app_1700.apk`.
+- Move with the pad or WASD. Drop a bomb, step off it, and break a crate.
+
+---
+
+## Session 87 — Native library reaches a C++ abort
+
+### Result
+- The browser is unchanged. Package `bim.app` still plays the local match from Session 86. `libbim.so` is still not loaded by the page.
+- A separate userspace ARM/Thumb runner, not in this repo, loads the armeabi-v7a library, applies the relocations, and calls the 38 `DT_INIT_ARRAY` functions before `JNI_OnLoad`.
+- The first constructor runs libc (mutex, malloc, locale) and then `abort`. The message it prints is `terminating due to %s foreign exception`. That is libc++ saying the thrown object is not one of its exceptions. `JNI_OnLoad` has not returned `0x00010004`.
+
+### Still out of reach
+- No frame is drawn by the library. There is no GL bridge and no `eglGetProcAddress` hook.
+- Online play still does not run. This does not make every APK run.
+
+### Next
+- Superseded by Session 88. The exception header was already a real libc++ object. Do not start from that note.
+
+---
+
+## Session 88 — Static constructors reach OpenSSL's CPU probes
+
+### Result
+- The browser is unchanged. Package `bim.app` still plays the local match. The runner is still `D:\DevCache\tmp\thumbrun.py`, not `src/`. `JNI_OnLoad` has not been entered.
+- The Session 87 abort was not a bad exception object. The class words at the thrown object were already `0x432b2b00, 0x434c4e47`. `orr.w` ignored `lsl #24`, so the class check returned 0. `itt ne` was advanced by xor, so `use_facet` skipped `pop {pc}` even though the facet pointer was filled. After both fixes the first constructor returned.
+- Constructor 12 then hashed the 6-byte string `Layout` as if it were 7,634,287 bytes. `ldrb` immediate was decoded as a word load, and the `adds` inside `itt eq` cleared Z, so the short-string length shift was skipped. Byte loads are their own encoding. Inside an IT block, a 16-bit instruction does not write flags, except `cmp`, `cmn`, and `tst`.
+- A later `std::length_error` ("The hash table exceeds its maximum size") was `add.w` of a rotated immediate. `f100 4140` is `#0xC0000000`, not `#0x440`. Thumb-2 `F100` / `F1A0` / `F1C0` use `expand_imm`. `F200` / `F2A0` stay a plain 12-bit value. `F1C0` is reverse subtract.
+- `tbb [pc, Rm]` was decoded as `ldrd` and left the image. ARM `clz` was decoded as `cmn`, so the integer divider branched to `0x79a4f04`.
+- The run now reaches init 25 of 40, about 2.2 million steps. OpenSSL's `_armv7_neon_probe` is `vorr q0, q0, q0` (`f2200150`) and returns. The stop is `_armv8_pmull_probe` at `0x6a6a28`, encoding `f2a00e00`.
+
+### Still out of reach
+- `sigsetjmp`, `sigaction`, and `sigprocmask` return 0. A probe that should raise SIGILL cannot longjmp, so nop-ing PMULL, AES, or SHA marks a feature the runner cannot execute.
+- No GL bridge and no `eglGetProcAddress`. The page does not draw from `libbim.so`. This does not make every APK run.
+
+### Next
+- Do not nop the PMULL probe. Give the probe a failure path, or implement that one instruction and the ones OpenSSL emits after a successful probe.
+- Do not port the runner into `src/apkrt` and do not edit goldfish Thumb cases 60–63 until `JNI_OnLoad` returns `0x00010004`.
+- The page is still `http://localhost:5173/?v=bim12`.
+
 

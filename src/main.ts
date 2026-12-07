@@ -1,4 +1,5 @@
 import './style.css';
+import { mountBim, type BimHandle } from './bim';
 import init, {
   VirtualCPU,
   init_emulator,
@@ -33,7 +34,7 @@ import init, {
   apk_files,
 } from '../pkg/nekodroid.js';
 
-const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
 
 // ── Web Audio API state ────────────────────────────────────────────────
 let audioCtx: AudioContext | null = null;
@@ -907,6 +908,23 @@ async function main() {
     const apkInput = document.getElementById('apk-file-input') as HTMLInputElement;
     const apkLogcat = document.getElementById('apk-logcat')!;
     const apkBody = document.getElementById('apk-body')!;
+    let bim: BimHandle | null = null;
+    const syncBim = () => {
+      let pkg = '';
+      try {
+        pkg = (JSON.parse(get_apk_info()) as { package?: string }).package ?? '';
+      } catch {
+        pkg = '';
+      }
+      if (pkg !== 'bim.app') {
+        bim?.stop();
+        bim = null;
+        return;
+      }
+      if (bim && apkBody.querySelector('.bim-play')) return;
+      bim?.stop();
+      bim = mountBim(apkBody, (path) => apk_asset(path));
+    };
     const apkTitle = document.getElementById('apk-title')!;
     const assetUrls = new Map<string, string>();
     let hostedHtml = '';
@@ -1237,7 +1255,9 @@ async function main() {
           });
         });
       }
-      for (const child of n.c ?? []) el.appendChild(renderNode(child));
+      for (const child of n.c ?? []) {
+        if (child) el.appendChild(renderNode(child));
+      }
       return el;
     };
 
@@ -1303,6 +1323,7 @@ async function main() {
         apkBody.appendChild(back);
       }
       apkLogcat.textContent = get_dalvik_logs() || '(no logcat)';
+      syncBim();
     };
 
     const refresh = (fn: () => string) => {
@@ -1314,6 +1335,8 @@ async function main() {
     };
 
     const openApk = (bytes: Uint8Array, name: string) => {
+      bim?.stop();
+      bim = null;
       assetUrls.forEach((url) => URL.revokeObjectURL(url));
       assetUrls.clear();
       hostedHtml = '';

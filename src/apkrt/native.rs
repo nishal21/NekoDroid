@@ -11,6 +11,16 @@ pub fn s(vm: &mut Vm, text: &str) -> u64 {
     vm.heap.new_str(text) as u64
 }
 
+/// Kotlin's null check reads frame 0. An empty trace throws before the real error.
+fn stack_elements(vm: &mut Vm) -> u32 {
+    let class_name = s(vm, "android.app.Activity");
+    let method_name = s(vm, "onCreate");
+    let el = vm.heap.new_obj("Ljava/lang/StackTraceElement;");
+    vm.heap.set_field(el, Rc::from("declaringClass"), class_name);
+    vm.heap.set_field(el, Rc::from("methodName"), method_name);
+    vm.heap.new_array("[Ljava/lang/StackTraceElement;", vec![el as u64])
+}
+
 pub fn opt_str(vm: &Vm, r: u32) -> Option<String> {
     if r == 0 { None } else { vm.heap.str(r).map(|s| s.to_string()) }
 }
@@ -350,7 +360,7 @@ fn throwable_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
             vm.fw.log('W', "System.err", &t);
             0
         }
-        "getStackTrace()[Ljava/lang/StackTraceElement;" => vm.heap.new_array("[Ljava/lang/StackTraceElement;", Vec::new()) as u64,
+        "getStackTrace()[Ljava/lang/StackTraceElement;" => stack_elements(vm) as u64,
         "setStackTrace([Ljava/lang/StackTraceElement;)V" | "addSuppressed(Ljava/lang/Throwable;)V" => 0,
         "getSuppressed()[Ljava/lang/Throwable;" => vm.heap.new_array("[Ljava/lang/Throwable;", Vec::new()) as u64,
         _ => return Ok(None),
@@ -625,9 +635,7 @@ fn java_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
                 return Ok(Some(0));
             }
             "join()V" | "join(J)V" | "interrupt()V" | "setDaemon(Z)V" | "setName(Ljava/lang/String;)V" | "setPriority(I)V" => return Ok(Some(0)),
-            "getStackTrace()[Ljava/lang/StackTraceElement;" => {
-                return Ok(Some(vm.heap.new_array("[Ljava/lang/StackTraceElement;", Vec::new()) as u64));
-            }
+            "getStackTrace()[Ljava/lang/StackTraceElement;" => return Ok(Some(stack_elements(vm) as u64)),
             "isAlive()Z" | "isInterrupted()Z" => return Ok(Some(0)),
             "getName()Ljava/lang/String;" => return Ok(Some(s(vm, "main"))),
             "getId()J" => return Ok(Some(1)),

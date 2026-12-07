@@ -25,8 +25,8 @@ pub fn call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
         return Ok(Some(v));
     }
     if c.name.as_ref().starts_with("OutlinedTextField") || c.name.as_ref().starts_with("TextField") {
-        text_field(vm, c);
         open_slots(vm, c)?;
+        text_field(vm, c);
         return Ok(Some(0));
     }
     let name = c.name.as_ref();
@@ -341,6 +341,7 @@ fn install_tabs(vm: &mut Vm, activity: u32, tabs: &[Rc<str>]) {
 }
 
 pub(crate) fn show_tab(vm: &mut Vm, class: &str) -> VmResult<()> {
+    vm.steps = 0;
     let pane = vm.fw.compose_pane;
     if pane == 0 {
         return Ok(());
@@ -351,6 +352,7 @@ pub(crate) fn show_tab(vm: &mut Vm, class: &str) -> VmResult<()> {
     let obj = tab_instance(vm, class);
     vm.fw.compose_tab = obj;
     vm.fw.compose_parent = pane;
+    super::catalog::reset_home_draw(vm);
     vm.fw.compose_nodes = 0;
     vm.fw.compose_depth = 0;
     let composer = composer(vm);

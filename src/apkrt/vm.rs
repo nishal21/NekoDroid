@@ -1126,6 +1126,14 @@ impl Vm {
                         self.heap.set_field(obj, name.clone(), reg as u64);
                         v = reg as u64;
                     }
+                    if v == 0 && op == 0x54 {
+                        let ty = self.dexes[f.dex].fields[w(1) as usize].ty.clone();
+                        if ty.contains("/lifecycle/") {
+                            let created = self.heap.new_obj(&ty);
+                            self.heap.set_field(obj, name.clone(), created as u64);
+                            v = created as u64;
+                        }
+                    }
                     // Compose reads Typography.bodySmall and ColorScheme fields off objects
                     // this runtime never constructed. While a composition is on screen, a
                     // missing object field becomes an empty instance of its declared type.

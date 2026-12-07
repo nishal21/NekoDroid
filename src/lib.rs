@@ -196,7 +196,7 @@ thread_local! {
     static APK_RT: RefCell<Option<apkrt::Session>> = RefCell::new(None);
 }
 
-const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024; // 32 MiB APK/ROM soft cap
+const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024; // browser tab cap; larger files exhaust wasm memory
 
 
 /// Initializes the emulator with configurable RAM.

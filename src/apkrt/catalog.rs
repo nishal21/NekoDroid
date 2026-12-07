@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use super::heap::Native;
 use super::hosthttp;
 use super::jutil;
 use super::native::s;
@@ -148,6 +149,7 @@ fn home_view_model(vm: &mut Vm) -> u32 {
         pairs.push((section, rail));
         pairs.push((s(vm, id) as u32, rail));
     }
+    let section_count = sections.len();
     let list = jutil::new_list(vm, "Ljava/util/ArrayList;", sections);
     let map = jutil::new_map(vm, "Ljava/util/LinkedHashMap;", pairs);
     let owner = vm.heap.new_obj(HOME_CLASS);
@@ -171,7 +173,26 @@ fn home_view_model(vm: &mut Vm) -> u32 {
         vm.heap.set_field(owner, Rc::from(field), value as u64);
     }
     vm.fw.view_models.push((0, Rc::from(HOME_CLASS), owner));
+    vm.fw.log('I', "nekodroid", &format!("atsu home sections {section_count}"));
     owner
+}
+
+/// PosterRail skips a list it already drew. A new tab pass has to draw it again.
+pub fn reset_home_draw(vm: &mut Vm) {
+    let Some(owner) = vm.fw.view_models.iter().find(|(_, class, _)| class.as_ref() == HOME_CLASS).map(|(_, _, obj)| *obj) else {
+        return;
+    };
+    let map = vm.heap.field(vm.heap.field(owner, "rails") as u32, "$v") as u32;
+    let Some(Native::Map(pairs)) = vm.heap.get(map).map(|o| &o.native) else {
+        return;
+    };
+    let rails: Vec<u32> = pairs.iter().map(|(_, rail)| *rail).collect();
+    for rail in rails {
+        let list = vm.heap.field(rail, "items") as u32;
+        if list != 0 {
+            vm.heap.set_field(list, Rc::from("$drawn"), 0);
+        }
+    }
 }
 
 fn flow(vm: &mut Vm, value: u32) -> u32 {
