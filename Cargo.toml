@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 wasm-bindgen = "0.2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 thiserror = "2"
+regex = "1"
 
 [profile.release]
 lto = true

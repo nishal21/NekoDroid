@@ -2299,3 +2299,262 @@ char* msg = "Application started";
 ### Next
 - Load an F-Droid APK whose UI is views and fragments, and stub the first `unsupported API` lines it logs.
 - Thumb-2, then VFP, before the goldfish kernel can run an APK natively.
+
+---
+
+## Session 69 — Eclipse WebView fills the phone
+
+### Result
+- The white band was `.apk-web` locked at 520px. The iframe now fills `#apk-body`. A WebView is match_parent, and the bundled page gets a small style so its root stretches.
+- Capacitor's startup calls return real objects: a thread pool that posts `run()`, `Pattern`/`Matcher` (via the `regex` crate), one remembered `WebSettings`, stored WebView clients, `PackageInfo` with version `120.0.6099.43` for the WebView package, `getApplicationInfo`, `HandlerThread.getLooper`, and `CookieManager`. `Debug.isDebuggerConnected` is false. `addJavascriptInterface` injects `window[name]` as a Proxy that returns null.
+- Browser: Eclipse Tic Tac Toe, Local Play opens the board ("Player X's Turn"). Phone body and iframe were both 687px, gap 0, and those stub lines were gone. `world.apk` still goes from "Hello from AndroidX" to "tapped". `cargo test --lib apkrt::player::tests` → 3 passed.
+
+### Still out of reach
+- The bridge Proxy does not call Java. Online match and Firebase stay dead.
+- Compose, JNI `.so`, and Play Services logic still do not run.
+
+### Next
+- If a Capacitor button needs a plugin, forward the Proxy call into the Java object instead of returning null.
+- Thumb-2, then VFP, for native goldfish APKs.
+
+---
+
+## Session 70 — NM Helper's page loads
+
+### Result
+- The white phone was `assets/public/index.html` with an empty `#root`. The script and CSS are `/static/...` inside the APK, so the iframe was asking Vite for them.
+- `apk_files` lists `assets/public/`. The phone rewrites those URLs to blobs and hooks `script`/`img`/`link`/`fetch` so later chunks resolve too. The frame is `allow-same-origin` because the blobs belong to this page.
+- Notification channel and manager calls return without a stub line. WebSettings setters already did.
+- Browser: NM Helper shows the sign-in screen (role, username, password). Logcat had no `unsupported API stubbed` lines. The iframe fills the phone. `world.apk` still taps. `cargo test --lib apkrt::player::tests` → 3 passed.
+
+### Still out of reach
+- Sign-in that needs a server or a Capacitor plugin. The bridge Proxy still returns null.
+- Reload the page after `npm run build:wasm`. An old tab keeps the previous wasm.
+
+### Next
+- Forward plugin calls if sign-in stops on the bridge.
+- Thumb-2, then VFP, for native goldfish APKs.
+
+---
+
+## Session 71 — Atsumaru gets past the type cast
+
+### Result
+- `FullTypeReference` crashed because `Class.getGenericSuperclass()` was null. The DEX `Signature` annotation is now kept, and that call returns a `ParameterizedType` whose argument is the real class (`android.content.Context` for the secure-activity lookup).
+- The process starts `Application.onCreate` before the activity. `App` is `eu.kanade.tachiyomi.App`.
+- Kotlin `lazy` runs its initializer. `CoroutineContext.plus` / `fold` build a combined context. `Class.getResourceAsStream` reads `org/conscrypt/conscrypt.properties` from the APK, and `Properties.load` / `getProperty` keep those values. That got Conscrypt's version parse past `NumberFormatException`.
+- `cargo test --lib apkrt::player::tests` → 3 passed. `cargo test --lib apkrt::dexfile::sig_tests` → 2 passed.
+
+### Still out of reach
+- Atsumaru's `App.onCreate` now stops in OkHttp: `At least one cipher suite is required` while `ConnectionSpec` is initializing. The UI is still the error banner.
+- Compose is logged once and is not drawn. Coroutines and Injekt are only the subset this startup touched.
+
+### Next
+- OkHttp's cipher-suite list during `ConnectionSpec.<clinit>`. Then the activity can start.
+- Reload after `npm run build:wasm` so the browser is not still on the type-cast build.
+
+---
+
+## Session 72 — Atsumaru builds an OkHttp client
+
+### Result
+- `listOf` was an empty list because R8 left that call on `androidx.tracing.Trace`, which this runtime does not interpret. `listOf` / `setOf` / `emptyList` now copy their arguments. `File.separator` is `/`. `System.getProperty` returns the Android values Okio asks for (`java.io.tmpdir` and the rest). `Runtime.getRuntime().availableProcessors()` is 8. `Class.getClassLoader` returns one loader. `File` constructors keep the path, and `toString` returns it.
+- `TrustManagerFactory.getTrustManagers()` returns one `X509TrustManager`, so OkHttp's client constructor finishes.
+- `kotlin.collections.ArrayAsCollection` iterates its array, so `ArrayList(Collection)` is no longer empty.
+- `cargo test --lib apkrt::player::tests` → 3 passed.
+
+### Still out of reach
+- Atsumaru's `App.onCreate` now stops in Okio while building the HTTP URL trie: `ArrayIndexOutOfBoundsException: length=2; index=2` in `ByteString.internalGet`. `ArraysKt.copyInto` is still a stub, so byte buffers are short.
+- No APK runtime here can run every app. Compose is not drawn. `libconscrypt_jni.so` does not run, so TLS is not real. Play Services is still a stub.
+
+### Next
+- Okio `copyInto` / `ByteString` so `HttpUrl` can parse. Then the activity.
+- Reload after `npm run build:wasm`.
+
+---
+
+## Session 73 — WebView images from the APK
+
+### Result
+- NM Helper's logo is `assets/public/static/media/logo-with-name….png`. The page sets that path after load. The frame's address is `about:srcdoc`, so `new URL(path, location.href)` threw and the picture stayed a request to Vite.
+- `hostPage` now maps `/static/...` and `static/...` without using that address. `src`, `srcset`, `fetch`, and CSS `url()` use the blob. The sign-in logo decodes at 1536×1024. The admin screen's mark decodes at 192×192.
+- This is TypeScript only. Vite reloads it. No wasm rebuild.
+
+### Still out of reach
+- Pictures on the network, and files that are not in the APK.
+- Atsumaru still stops in Okio. Compose and JNI are unchanged.
+
+### Next
+- Okio `copyInto` for Atsumaru's URL trie.
+- A picture that is only on the network still needs a real request.
+
+---
+
+## Session 74 — Atsumaru opens MainActivity
+
+### Result
+- Kotlin and kotlinx methods that have bytecode run when nothing else handles the call. Compose classes stay stubs. `ArraysKt.copyInto`, the URL trie, and kotlinx JSON init get past the old `ByteString` crash.
+- A Kotlin `INSTANCE`, `Companion`, or `Default` field runs `<init>()V` once. `TimeUnit.convert` uses the unit's scale. `Long.getLong` returns the default. `java.net.IDN.toASCII` returns the ASCII host. `Character.charCount` is 1 or 2. `sun.misc.Unsafe` is one object. `Class.getDeclaredField` returns a `Field`.
+- Plain hosts (`atsu.moe`) skip OkHttp's IDNA table. `WorkRequest.Builder` keeps a `WorkSpec`. A missing `lifecycleRegistry` is created on read. `isTaskRoot` is true. A null splash-screen call returns.
+- `MainActivity` stays up. `apk_ui` is package `moe.atsu`, title Atsumaru, activity `eu.kanade.tachiyomi.ui.main.MainActivity`, stack 1, `root` null. `setContent` is Jetpack Compose, so the phone body is empty.
+- `cargo test --lib apkrt::player::tests` → 3 passed. The probe that read `D:\Codesss\atsumaru\atsu-arm64-v8a.apk` is gone.
+
+### Still out of reach
+- The library UI is Compose. It is not drawn, and taps do not browse.
+- `libconscrypt_jni.so` does not run. HTTPS is not real.
+- This runtime still does not run every APK.
+
+### Next
+- Reload after `npm run build:wasm`. The phone title is Atsumaru and the body stays blank until Compose is drawn.
+- A view-based APK is still the path that shows a usable screen.
+
+---
+
+## Session 75 — A picture that is not in the APK
+
+### Result
+- A WebView `<img src="https://...">` already painted. `fetch` and XHR of that same URL did not: the frame is not allowed to read another site's bytes, so the app never got a picture to show.
+- The Vite dev server now answers `GET /__neko_net?u=`. It fetches that public http(s) URL and returns the bytes. Private hosts, localhost, and link-local addresses are refused. The frame's `fetch` and XHR GET/HEAD of a foreign URL use this path. An `<img>` keeps the real URL.
+- A foreign URL is no longer swapped for an APK file just because the path matches. `setImageURI` of an `http` or `https` URI is stored on the image view, and the phone uses that URL.
+- Checked in the browser with NM Helper open. `https://nmhelper.in/thumbnail.jpg` is not in the APK. `fetch` and XHR both returned 281647 bytes, `image/jpeg`, and the image decoded at 1536×1024. The sign-in logo is still a blob and decodes at 1536. `http://127.0.0.1/` is 400. `cargo test --lib apkrt::player::tests` → 3 passed. `npm run build:wasm` finished.
+
+### Still out of reach
+- This does not make every APK run. Atsumaru's home is still Compose and is not drawn. `libconscrypt_jni.so` does not run, so HTTPS from Dalvik is not a real request. Coil and OkHttp inside the VM do not download through this proxy.
+- The proxy exists on `vite` only. A static deploy has no `/__neko_net`. `fetch` then tries the URL itself, and the browser may block it. An `<img>` of a public `https` URL can still paint.
+- POST is not proxied. NM Helper sign-in still does not complete.
+
+### Next
+- Hard-reload `http://localhost:5173/` so the new Vite server and wasm are the ones in the tab.
+- A picture the page fetches with GET from a public URL can appear. A picture OkHttp loads inside the VM still cannot.
+
+---
+
+## Session 76 — Atsumaru's Compose home draws text
+
+### Result
+- `setContent` runs the composable. A void Compose call that takes a content lambda opens that lambda. `ComposableLambdaImpl.invoke` forwards the arguments to the app block. `GapComposer.shouldExecute` is true, and `rememberedValue` is the same `Empty` object every time, so `remember` runs.
+- A missing object field read during composition becomes an empty instance of that field's type. A null `booleanValue` / `intValue` returns 0. A null `get*` / `equals` during composition returns 0. A null array read returns 0. String outline `m(String, String)` concatenates. `getOrCreateKotlinClass` keeps the class name, so Voyager's screen key is not empty.
+- The walk stops after 240 layout groups. Deeper slots are not opened. That is what kept the launch under the 5,000,000 step limit.
+- `Text`, `BasicText`, and `Icon` record their string. Checked with Atsumaru: `cargo` launch is `Ok`, and the UI JSON has text nodes including Atsumaru, Bookmarks, Explore, Community, Profile, Home, and the side-menu labels. `cargo test --lib apkrt::player::tests` → 3 passed. `npm run build:wasm` finished.
+- Browser at `http://localhost:5173/?v=compose76`, APK `atsu-arm64-v8a.apk`. Title is Atsumaru, `.apk-error` is 0, `#apk-body` is 1674 characters and includes those labels. The phone is a vertical list of the strings, not the tab bar, posters, or a screen you can tap through.
+
+### Still out of reach
+- This is not a recomposer. Clicks do not change tabs. Images from Coil do not download. `libconscrypt_jni.so` does not run.
+- This does not make every APK run. A Compose screen whose labels are past the 240-group cap stays without those labels.
+
+### Next
+- Hard-reload `http://localhost:5173/`. A tab that says "Relaunch to update" is still the old wasm, and the body stays blank there.
+- Taps and covers are the next hole, not another blank `setContent`.
+
+---
+
+## Session 77 — UPI Down? uses a Capacitor hostname
+
+### Result
+- Capacitor's `server.hostname` is `app.upidown.nishal.dev` with `androidScheme` `https`. That name is the app's own files in `assets/public`. It is not a DNS name. The WebView was opening it as a real URL, so Chrome showed "server IP address could not be found" and the broken-page icon.
+- `loadUrl` of `https://<that hostname>/...` now reads `assets/public` ( `/` is `index.html`, a path with no dot tries `path/index.html` ). `localhost`, `capacitor://`, and `file:///android_asset/` are unchanged.
+- The frame treats that hostname like `localhost` when rewriting scripts and pictures. A directory that has `index.html` also answers at the directory path. `https://upidown.nishal.dev` stays a network request. It is the API, not the bundled site.
+- Browser: debug APK, title `UPI Down?`, no error banner. The page shows "Is UPI down right now?", the red "My payment failed" button, and the bank list (SBI, HDFC, and the rest). `cargo test --lib apkrt::player::tests` → 3 passed. `npm run build:wasm` finished.
+
+### Still out of reach
+- Splash screen, edge-to-edge, and `ServiceWorkerController` are still stubs. The page does not need them to draw.
+- Live "down / slow / working" still needs `https://upidown.nishal.dev` to answer. The row on screen was "NO INFO".
+- This does not make every APK run.
+
+### Next
+- Hard-reload `http://localhost:5173/`. A tab that says "Relaunch to update" is the old wasm and still tries DNS for `app.upidown.nishal.dev`.
+
+---
+
+## Session 78 — Atsumaru tabs switch
+
+### Result
+- The phone is no longer one long dump of every Compose string. Five tabs are drawn: Library, Explore, Bookmarks, Community, Profile. A tap runs that tab's `Content` only.
+- Library shows the beta notice and "Send feedback". Explore shows Series, Lists, Users, Groups, "Search series", and the filter labels (type, format, tags, year, chapters). Bookmarks shows Bookmarks, History, My lists, Saved lists, Saved posts, Saved media, Moments. Community shows Feed and Chats. Profile shows Overview, Public, and Settings.
+- A Compose call that throws no longer wipes the rest of the screen. `kotlinx.serialization`, OkHttp, and Ktor are not executed during composition. `LazyColumn` / `item` / `items` open their content lambda, including a one-argument lambda. A button or tab `Function0` runs, then the current tab is drawn again.
+- Browser at `http://localhost:5173/?v=atsu78`, APK `D:\Codesss\atsumaru\atsu-arm64-v8a.apk`. Title Atsumaru, `.apk-error` is 0. Library is the first screen. Tapping Explore replaces it with the filter screen, and Explore in the bar is the selected one. Bookmarks and Profile switch too. `cargo test --lib apkrt::player::tests` → 3 passed. `npm run build:wasm` finished.
+
+### Still out of reach
+- This is the labels and the tab switch, not Atsumaru's real layout. No covers, no cards, no reader, no account, no catalog from the network.
+- `libconscrypt_jni.so` does not run. Coil does not download. The library has no series in it because the source list never loads.
+- History, Chats, and Settings are labels on their screen. They do not open a second page. "Search series" is text, not a search that returns titles.
+- This does not make every APK run.
+
+### Next
+- Hard-reload `http://localhost:5173/?v=atsu78`. A tab that says "Relaunch to update" is the old wasm and still shows the flat string list.
+- Open `atsu-arm64-v8a.apk`. Use the bottom bar. Do not expect chapters or covers.
+
+---
+
+## Session 79 — UPI Down? clicks run the page
+
+### Result
+- The UPI page was painted HTML with no running scripts. "My payment failed" is a React button. Nothing was listening, so the tap did nothing.
+- Next loads its scripts from `/_next/static/chunks/...`. Those addresses were rewritten to blob URLs, and the loader never attached them. A request for that path was the emulator page, returned as HTML.
+- `public/neko-sw.js` now answers those paths with the file from the APK. Script tags keep the `/_next/...` path. The frame is `/__neko_frame.html` after the files are in the cache. Pictures stay blob URLs.
+- Browser: UPI Down? debug APK. The clock is a real time, the status line is "Quiet right now", and tapping "My payment failed" opens "Which bank failed?".
+
+### Still out of reach
+- The app's own `/sw.js` is not in the APK as a worker we can run. Registration still gets the emulator HTML back.
+- This does not make every APK's taps work. Atsumaru's History, Chats, and Settings labels are still not separate pages.
+
+### Next
+- Hard-reload `http://localhost:5173/` once so the new service worker is the one in the tab, then open the UPI APK again.
+
+---
+
+## Session 80 — Atsumaru catalog, covers, and a chapter
+
+### Result
+- The library list was empty because home data is fetched after composition, and OkHttp never leaves the VM. For package `moe.atsu` the phone now asks `https://atsu.moe/api/home2/...` itself and draws the rows.
+- Library shows Hot arrivals, Popular, Rising, Hidden gems, Most bookmarked, and Recently added. Covers come from `https://cdn.atsu.moe/static/...` through `GET /__neko_net`. A tap opens the series from `/api/manga/page`. A chapter opens `/api/read/chapter` and stacks the page images. Back leaves the chapter, then the series.
+- The white beta column is covered. The phone surface is `#121016`, covers sit in rows, and the bar is Library, Explore, Bookmarks, Community, Profile.
+- Sign-in is a form POST to `/api/auth/login` (`username`, `password`). The proxy now accepts POST for a public URL and replays a `token` cookie the response sets. A wrong password returns "Invalid username or password".
+- Browser, `atsu-arm64-v8a.apk`, `http://localhost:5173/?v=atsu81`. Title Atsumaru, no error banner. 120 covers decoded. "Into Your Dreams" chapter 3 is 8 pages, first page 800×13730, and scrolling shows the next panels. No Rust change, so wasm was not rebuilt.
+
+### Still out of reach
+- This screen is drawn by the page, not by Compose. `LaunchedEffect` is still a no-op. OkHttp and `libconscrypt_jni.so` still do not run.
+- Bookmarks stay empty until a real account sets the `token` cookie. Community is not the feed. Series with `isAdult` are left out.
+- POST exists on `vite` only. A static deploy has no `/__neko_net`.
+- This does not make every APK run.
+
+### Next
+- Hard-reload `http://localhost:5173/?v=atsu81` and open `atsu-arm64-v8a.apk`. A tab that says "Relaunch to update" can still be the white beta list.
+- Scroll a chapter to read it. Sign-in needs a real username and password.
+
+---
+
+## Session 81 — The stand-in catalog is gone
+
+### Result
+- The dark cover list was not Atsumaru. It was a page drawn in place of the app, and it hid the Compose tree. `src/atsu.ts` and its styles are removed. The phone shows the app's own tree again.
+- Browser, `atsu-arm64-v8a.apk`, `http://localhost:5173/?v=atsu82`. Title Atsumaru, no error banner, no `.atsu` node. Library is the beta notice and Send feedback. Explore is the app's own screen: Series, Lists, Users, Groups, Search series, and the filters. No wasm rebuild.
+
+### Still out of reach
+- That tree is the app's labels, not Atsumaru's layout. No covers, no novel text, no reader. `LaunchedEffect` is still a no-op. OkHttp and `libconscrypt_jni.so` still do not run.
+- Gotoubun no Hanayome: Shunkashūtō is a novel. Its chapters have no page images. The stand-in said "no pages" instead of the app's novel reader.
+- This does not make every APK run.
+
+### Next
+- Hard-reload `http://localhost:5173/?v=atsu82`. A tab still on the cover list is the old page.
+- The app's own Compose screen is what should be on the phone. It is not the finished Atsumaru UI.
+
+---
+
+## Session 82 — Atsumaru's home draws its own posters
+
+### Result
+- Library still runs the app's Compose tree. `HomeViewModel` is filled from the six public `home2` lists, and `collectAsState` / `collectAsStateWithLifecycle` keep that list instead of throwing it away. `PosterRail` calls `PosterKt.Poster`. When that call does not emit an image, the cover is taken from the poster fields and shown through `/__neko_net`.
+- Browser, `atsu-arm64-v8a.apk`, `http://localhost:5173/?v=atsu84`. Title Atsumaru, no error banner, no `.atsu` node. Library has the beta notice, Hot Arrivals with covers (Gotōbun, Into Your Dreams, Falls In Love Too Late), the welcome card, and the other rails. 36 covers decoded. Explore still opens Search series and the filters.
+- Package `moe.atsu` uses the dark page colors. Other apps stay on the light phone. Player tests stayed 3. Wasm was rebuilt.
+
+### Still out of reach
+- A cover tap does not open the series. Chapter pages and novel text still do not run. Sign-in still does not leave the VM.
+- `LaunchedEffect`, OkHttp, and `libconscrypt_jni.so` still do not run. The rails are fetched beside that, not by the app's HTTP stack.
+- This does not make every APK run.
+
+### Next
+- Hard-reload `http://localhost:5173/?v=atsu84`. A tab that says "Relaunch to update" is the old wasm and still shows the text-only library.
+- Open `atsu-arm64-v8a.apk`. Library should show the beta card and the cover rows. Explore should still show Search series.
+
+

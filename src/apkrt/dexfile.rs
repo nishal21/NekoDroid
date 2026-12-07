@@ -90,6 +90,8 @@ pub struct ClassDef {
     pub direct_methods: Vec<EncodedMethod>,
     pub virtual_methods: Vec<EncodedMethod>,
     pub static_values: Vec<EncValue>,
+    /// Concatenated `dalvik.annotation.Signature`, when the class has one.
+    pub signature: Option<Rc<str>>,
 }
 
 #[derive(Debug)]
@@ -273,8 +275,10 @@ impl Dex {
                     interfaces.push(ty(r.u16(interfaces_off + 4 + j * 2)? as u32)?);
                 }
             }
+            let annotations_off = r.u32(base + 20)? as usize;
             let class_data_off = r.u32(base + 24)? as usize;
             let static_values_off = r.u32(base + 28)? as usize;
+            let signature = read_class_signature(&r, annotations_off, &strings, &types);
             let mut def = ClassDef {
                 name,
                 access,
@@ -285,6 +289,7 @@ impl Dex {
                 direct_methods: Vec::new(),
                 virtual_methods: Vec::new(),
                 static_values: Vec::new(),
+                signature,
             };
             if class_data_off != 0 {
                 let mut off = class_data_off;
@@ -427,4 +432,236 @@ fn parse_value(r: &Rd, off: &mut usize) -> Result<EncValue, String> {
         0x1f => EncValue::Bool(arg != 0),
         _ => return Err(format!("bad encoded value type {ty:#x}")),
     })
+}
+
+/// A JVM generic type from a class signature. `Raw` is a descriptor (`Ljava/lang/String;`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GenType {
+    Raw(String),
+    Param { raw: String, args: Vec<GenType> },
+    Array(Box<GenType>),
+    Var(String),
+}
+
+struct SigP<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl SigP<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+    fn bump(&mut self) -> Option<u8> {
+        let c = self.peek()?;
+        self.i += 1;
+        Some(c)
+    }
+}
+
+fn parse_field(p: &mut SigP) -> Option<GenType> {
+    match p.peek()? {
+        b'L' => parse_class(p),
+        b'[' => {
+            p.bump();
+            let c = p.peek()?;
+            if matches!(c, b'L' | b'[' | b'T') {
+                Some(GenType::Array(Box::new(parse_field(p)?)))
+            } else {
+                p.bump();
+                Some(GenType::Raw(format!("[{}", c as char)))
+            }
+        }
+        b'T' => {
+            p.bump();
+            let start = p.i;
+            while p.peek().is_some_and(|c| c != b';') {
+                p.bump();
+            }
+            let name = String::from_utf8_lossy(&p.s[start..p.i]).into_owned();
+            p.bump();
+            Some(GenType::Var(name))
+        }
+        _ => None,
+    }
+}
+
+fn parse_arg(p: &mut SigP) -> Option<GenType> {
+    match p.peek()? {
+        b'*' => {
+            p.bump();
+            Some(GenType::Raw("Ljava/lang/Object;".into()))
+        }
+        b'+' | b'-' => {
+            p.bump();
+            parse_field(p)
+        }
+        _ => parse_field(p),
+    }
+}
+
+fn parse_class(p: &mut SigP) -> Option<GenType> {
+    if p.bump() != Some(b'L') {
+        return None;
+    }
+    let mut raw = String::from("L");
+    let mut args = Vec::new();
+    loop {
+        match p.peek()? {
+            b'<' => {
+                p.bump();
+                args.clear();
+                while p.peek()? != b'>' {
+                    args.push(parse_arg(p)?);
+                }
+                p.bump();
+            }
+            b'.' => {
+                p.bump();
+                raw.push('$');
+                args.clear();
+            }
+            b';' => {
+                p.bump();
+                raw.push(';');
+                break;
+            }
+            c => {
+                raw.push(c as char);
+                p.bump();
+            }
+        }
+    }
+    if args.is_empty() { Some(GenType::Raw(raw)) } else { Some(GenType::Param { raw, args }) }
+}
+
+fn skip_formals(p: &mut SigP) -> Option<()> {
+    if p.bump() != Some(b'<') {
+        return None;
+    }
+    while p.peek()? != b'>' {
+        while p.peek().is_some_and(|c| c != b':') {
+            p.bump();
+        }
+        if p.peek() != Some(b':') {
+            return None;
+        }
+        while p.peek() == Some(b':') {
+            p.bump();
+            if matches!(p.peek(), Some(b'L' | b'[' | b'T')) {
+                parse_field(p)?;
+            }
+        }
+    }
+    p.bump();
+    Some(())
+}
+
+/// Superclass portion of a class signature (`Lpkg/Super<LArg;>;` or with leading formals).
+pub fn generic_superclass(sig: &str) -> Option<GenType> {
+    let mut p = SigP { s: sig.as_bytes(), i: 0 };
+    if p.peek() == Some(b'<') {
+        skip_formals(&mut p)?;
+    }
+    parse_field(&mut p)
+}
+
+fn read_class_signature(r: &Rd, annotations_off: usize, strings: &[Rc<str>], types: &[Rc<str>]) -> Option<Rc<str>> {
+    if annotations_off == 0 {
+        return None;
+    }
+    let set_off = r.u32(annotations_off).ok()? as usize;
+    if set_off == 0 {
+        return None;
+    }
+    let count = r.u32(set_off).ok()? as usize;
+    for i in 0..count {
+        let ann = r.u32(set_off + 4 + i * 4).ok()? as usize;
+        let mut off = ann + 1;
+        let type_idx = r.uleb(&mut off).ok()?;
+        let n_elem = r.uleb(&mut off).ok()?;
+        let is_sig = types.get(type_idx as usize).is_some_and(|t| t.as_ref() == "Ldalvik/annotation/Signature;");
+        if !is_sig {
+            for _ in 0..n_elem {
+                r.uleb(&mut off).ok()?;
+                parse_value(r, &mut off).ok()?;
+            }
+            continue;
+        }
+        let mut text = String::new();
+        for _ in 0..n_elem {
+            r.uleb(&mut off).ok()?;
+            if let Some(part) = sig_strings(r, &mut off, strings).ok().flatten() {
+                text.push_str(&part);
+            }
+        }
+        if !text.is_empty() {
+            return Some(Rc::from(text));
+        }
+    }
+    None
+}
+
+fn sig_strings(r: &Rd, off: &mut usize, strings: &[Rc<str>]) -> Result<Option<String>, String> {
+    let head = r.byte(*off)?;
+    *off += 1;
+    let ty = head & 0x1f;
+    let size = ((head >> 5) as usize) + 1;
+    match ty {
+        0x17 => {
+            let idx = read_sized(r, off, size, false)? as usize;
+            Ok(strings.get(idx).map(|s| s.to_string()))
+        }
+        0x1c => {
+            let n = r.uleb(off)?;
+            let mut acc = String::new();
+            for _ in 0..n {
+                if let Some(part) = sig_strings(r, off, strings)? {
+                    acc.push_str(&part);
+                }
+            }
+            Ok(Some(acc))
+        }
+        0x00 | 0x02 | 0x03 | 0x04 | 0x06 | 0x10 | 0x11 | 0x15 | 0x16 | 0x18 | 0x19 | 0x1a | 0x1b => {
+            read_sized(r, off, size, false)?;
+            Ok(None)
+        }
+        0x1d => {
+            r.uleb(off)?;
+            let n = r.uleb(off)?;
+            for _ in 0..n {
+                r.uleb(off)?;
+                sig_strings(r, off, strings)?;
+            }
+            Ok(None)
+        }
+        0x1e | 0x1f => Ok(None),
+        _ => Err(format!("bad encoded value type {ty:#x}")),
+    }
+}
+
+#[cfg(test)]
+mod sig_tests {
+    use super::*;
+
+    #[test]
+    fn generic_superclass_reads_full_type() {
+        let g = generic_superclass("Luy/kohesive/injekt/api/FullTypeReference<Leu/kanade/tachiyomi/ui/base/activity/BaseActivity;>;").unwrap();
+        assert_eq!(
+            g,
+            GenType::Param {
+                raw: "Luy/kohesive/injekt/api/FullTypeReference;".into(),
+                args: vec![GenType::Raw("Leu/kanade/tachiyomi/ui/base/activity/BaseActivity;".into())],
+            }
+        );
+    }
+
+    #[test]
+    fn generic_superclass_skips_formals() {
+        let g = generic_superclass("<T:Ljava/lang/Object;>Ljava/util/ArrayList<TT;>;").unwrap();
+        assert_eq!(
+            g,
+            GenType::Param { raw: "Ljava/util/ArrayList;".into(), args: vec![GenType::Var("T".into())] }
+        );
+    }
 }

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::dexfile::{ACC_STATIC, Code, Dex, EncValue};
 use super::framework::FwState;
 use super::heap::{Heap, Native};
-use super::{hierarchy, native};
+use super::{catalog, hierarchy, native};
 
 pub enum Flow {
     Throw(u32),
@@ -41,6 +41,7 @@ pub struct Class {
     pub dex: usize,
     pub methods: Vec<Rc<Method>>,
     pub statics: Vec<(Rc<str>, Option<EncValue>)>,
+    pub signature: Option<Rc<str>>,
 }
 
 #[derive(Clone)]
@@ -161,6 +162,8 @@ impl Frame {
 pub struct Vm {
     pub dexes: Vec<Dex>,
     pub classes: HashMap<Rc<str>, Rc<Class>>,
+    /// Bytecode for library classes we do not interpret as a whole. Used when a call has no HLE.
+    pub(crate) bundled: HashMap<(Rc<str>, Rc<str>), Rc<Method>>,
     initialized: HashMap<Rc<str>, bool>,
     pub statics: HashMap<Rc<str>, u64>,
     pub heap: Heap,
@@ -181,9 +184,34 @@ const MAX_DEPTH: usize = 900;
 impl Vm {
     pub fn new(dexes: Vec<Dex>, fw: FwState) -> Vm {
         let mut classes = HashMap::new();
+        let mut bundled = HashMap::new();
         for (di, dex) in dexes.iter().enumerate() {
             for def in &dex.classes {
-                if classes.contains_key(&def.name) || hierarchy::is_forced_framework(&def.name) {
+                if hierarchy::is_forced_framework(&def.name) {
+                    let kotlin = (def.name.starts_with("Lkotlin/") || def.name.starts_with("Lkotlinx/"))
+                        && !def.name.contains("/compose/");
+                    for em in def.direct_methods.iter().chain(def.virtual_methods.iter()) {
+                        let mid = &dex.methods[em.method_idx as usize];
+                        let search = mid.name.as_ref() == "binarySearch" || mid.name.starts_with("binarySearch$");
+                        let clinit = mid.name.as_ref() == "<clinit>";
+                        if em.code.is_none() || (!kotlin && !search) || (clinit && !kotlin) {
+                            continue;
+                        }
+                        bundled.entry((def.name.clone(), mid.key.clone())).or_insert_with(|| {
+                            Rc::new(Method {
+                                class: def.name.clone(),
+                                name: mid.name.clone(),
+                                key: mid.key.clone(),
+                                shorty: dex.protos[mid.proto as usize].shorty.clone(),
+                                access: em.access,
+                                code: em.code.clone(),
+                                dex: di,
+                            })
+                        });
+                    }
+                    continue;
+                }
+                if classes.contains_key(&def.name) {
                     continue;
                 }
                 let mut methods = Vec::new();
@@ -207,13 +235,22 @@ impl Vm {
                     .collect();
                 classes.insert(
                     def.name.clone(),
-                    Rc::new(Class { name: def.name.clone(), super_name: def.super_name.clone(), interfaces: def.interfaces.clone(), dex: di, methods, statics }),
+                    Rc::new(Class {
+                        name: def.name.clone(),
+                        super_name: def.super_name.clone(),
+                        interfaces: def.interfaces.clone(),
+                        dex: di,
+                        methods,
+                        statics,
+                        signature: def.signature.clone(),
+                    }),
                 );
             }
         }
         Vm {
             dexes,
             classes,
+            bundled,
             initialized: HashMap::new(),
             statics: HashMap::new(),
             heap: Heap::default(),
@@ -461,6 +498,28 @@ impl Vm {
         Ok(obj)
     }
 
+    pub(crate) fn ensure_bundled_clinit(&mut self, class: &str) -> VmResult<()> {
+        let mark: Rc<str> = Rc::from(format!("<bundled-clinit>{class}"));
+        if self.statics.contains_key(&mark) {
+            return Ok(());
+        }
+        self.statics.insert(mark, 1);
+        let key = (Rc::from(class), Rc::from("<clinit>()V"));
+        if let Some(m) = self.bundled.get(&key).cloned() {
+            self.execute(&m, &[])?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_singleton_init(&mut self, class: &str, obj: u32) -> VmResult<bool> {
+        let key = (Rc::from(class), Rc::from("<init>()V"));
+        let Some(m) = self.bundled.get(&key).cloned() else {
+            return Ok(false);
+        };
+        self.execute(&m, &[obj])?;
+        Ok(true)
+    }
+
     pub fn execute(&mut self, m: &Rc<Method>, args: &[u32]) -> VmResult<u64> {
         let Some(code) = m.code.clone() else {
             return Err(Flow::Fatal(format!("no code for {}->{}", m.class, m.key)));
@@ -553,6 +612,12 @@ impl Vm {
             let m = &d.methods[midx as usize];
             (m.class.clone(), m.key.clone(), m.name.clone(), d.protos[m.proto as usize].shorty.clone())
         };
+        if name.as_ref() == "toCanonicalHost" {
+            let raw = self.str_of(args.first().copied().unwrap_or(0)).unwrap_or_default();
+            let plain = !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+            f.result = if plain { native::s(self, &raw.to_ascii_lowercase()) } else { 0 };
+            return Ok(());
+        }
         let res = match kind {
             3 => {
                 self.ensure_init(&class)?;
@@ -569,6 +634,33 @@ impl Vm {
             _ => {
                 let recv = args.first().copied().unwrap_or(0);
                 if recv == 0 {
+                    let unbox = matches!(
+                        name.as_ref(),
+                        "booleanValue" | "intValue" | "longValue" | "floatValue" | "doubleValue" | "byteValue" | "shortValue" | "charValue"
+                    );
+                    let soft = self.fw.compose_parent != 0
+                        && (name.starts_with("get")
+                            || matches!(name.as_ref(), "size" | "isEmpty" | "iterator" | "hasNext" | "next" | "equals"));
+                    if self.fw.compose_parent != 0 && (name.as_ref() == "append" || name.starts_with("append$")) {
+                        let b = self.heap.new_obj("Ljava/lang/StringBuilder;");
+                        if let Some(o) = self.heap.get_mut(b) {
+                            o.native = Native::Builder(String::new());
+                        }
+                        f.result = b as u64;
+                        return Ok(());
+                    }
+                    if self.fw.compose_parent != 0 && matches!(name.as_ref(), "toString" | "toLowerCase" | "toUpperCase" | "trim") {
+                        f.result = self.heap.new_str("") as u64;
+                        return Ok(());
+                    }
+                    if self.fw.compose_parent != 0 && matches!(name.as_ref(), "length" | "isBlank" | "isEmpty") {
+                        f.result = if name.as_ref() == "length" { 0 } else { 1 };
+                        return Ok(());
+                    }
+                    if class.contains("splashscreen/") || unbox || soft {
+                        f.result = if name.as_ref() == "isEmpty" { 1 } else { 0 };
+                        return Ok(());
+                    }
                     return Err(self.npe(&format!("Attempt to invoke {}.{} on a null object reference", pretty_class(&class), name)));
                 }
                 let rc = self.heap.class_of(recv).ok_or_else(|| Flow::Fatal("dangling reference".into()))?;
@@ -576,10 +668,72 @@ impl Vm {
             }
         };
         f.result = match res {
-            Resolved::App(m) => self.execute(&m, &args)?,
-            Resolved::Framework(fc) => native::invoke(self, &NativeCall { class: fc, name, key, shorty, is_static: kind == 3, args })?,
+            Resolved::App(m) => {
+                if self.fw.compose_parent != 0 && Self::compose_layout(&name) {
+                    let call = NativeCall { class: class.clone(), name: name.clone(), key: key.clone(), shorty, is_static: kind == 3, args: args.clone() };
+                    if let Some(v) = super::compose::call(self, &call)? {
+                        v
+                    } else {
+                        self.compose_or_run(&m, &args)?
+                    }
+                } else {
+                    self.compose_or_run(&m, &args)?
+                }
+            }
+            Resolved::Framework(fc) => {
+                let call = NativeCall { class: fc.clone(), name, key: key.clone(), shorty, is_static: kind == 3, args };
+                if let Some(v) = native::dispatch(self, &call)? {
+                    v
+                } else if let Some(m) = self
+                    .bundled
+                    .get(&(fc, key.clone()))
+                    .cloned()
+                    .or_else(|| self.bundled.get(&(class, key)).cloned())
+                {
+                    self.compose_or_run(&m, &call.args)?
+                } else {
+                    native::lenient(self, &call)
+                }
+            }
         };
         Ok(())
+    }
+
+    fn compose_layout(name: &str) -> bool {
+        name.starts_with("LazyColumn")
+            || name.starts_with("LazyRow")
+            || name.starts_with("LazyVerticalGrid")
+            || name == "item"
+            || name.starts_with("item$")
+            || name == "items"
+            || name.starts_with("items$")
+    }
+
+    /// A composable that throws would erase the rest of the screen. Keep drawing.
+    fn compose_or_run(&mut self, method: &Rc<Method>, args: &[u32]) -> VmResult<u64> {
+        if self.fw.compose_parent != 0 {
+            let class = method.class.as_ref();
+            if class.contains("serialization/") || class.contains("/okhttp") || class.contains("/ktor") {
+                return Ok(0);
+            }
+            if class.contains("coil") {
+                let key = method.key.as_ref();
+                let ui = key.contains("Lazy") || key.contains("Image") || key.contains("Column") || key.contains("Row") || key.contains("Text");
+                if !ui {
+                    return Ok(0);
+                }
+            }
+        }
+        match self.execute(method, args) {
+            Ok(v) => Ok(v),
+            Err(Flow::Throw(_)) if self.fw.compose_parent != 0 => {
+                if method.name.as_ref().starts_with("HomeSectionItem") {
+                    catalog::section_fallback(self, args);
+                }
+                Ok(0)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn array_index(&mut self, arr: u32, idx: i32) -> VmResult<usize> {
@@ -908,6 +1062,16 @@ impl Vm {
             0x44..=0x51 => {
                 let (bb, cc) = ((w(1) & 0xff) as usize, (w(1) >> 8) as usize);
                 let arr = f.regs[bb];
+                if arr == 0 && self.fw.compose_parent != 0 {
+                    if op < 0x4b {
+                        let k = (op - 0x44) % 7;
+                        if k == 1 {
+                            f.setw(aa, 0);
+                        } else {
+                            f.regs[aa] = 0;
+                        }
+                    }
+                } else {
                 let idx = self.array_index(arr, f.regs[cc] as i32)?;
                 let k = (op - 0x44) % 7;
                 if op < 0x4b {
@@ -929,17 +1093,50 @@ impl Vm {
                         d[idx] = v;
                     }
                 }
+                }
                 f.pc += 2;
             }
             0x52..=0x5f => {
                 let obj = f.regs[b];
                 let name = self.dexes[f.dex].fields[w(1) as usize].name.clone();
-                if obj == 0 {
-                    return Err(self.npe(&format!("Attempt to access field '{name}' on a null object reference")));
-                }
                 let wide = (op - 0x52) % 7 == 1;
-                if op < 0x59 {
-                    let v = self.heap.field(obj, &name);
+                if obj == 0 {
+                    if self.fw.compose_parent != 0 {
+                        if wide {
+                            f.setw(a, 0);
+                        } else {
+                            f.regs[a] = 0;
+                        }
+                    } else {
+                        return Err(self.npe(&format!("Attempt to access field '{name}' on a null object reference")));
+                    }
+                } else if op < 0x59 {
+                    let mut v = self.heap.field(obj, &name);
+                    if v == 0 && name.as_ref() == "immediate" {
+                        let cl = self.heap.class_of(obj).unwrap_or_else(|| Rc::from(""));
+                        if cl.starts_with("Lkotlinx/coroutines/") || cl.contains("Dispatcher") {
+                            v = obj as u64;
+                        }
+                    }
+                    if v == 0 && {
+                        let lower = name.to_ascii_lowercase();
+                        lower.contains("lifecycle") || lower == "registry"
+                    } {
+                        let reg = self.heap.new_obj("Landroidx/lifecycle/LifecycleRegistry;");
+                        self.heap.set_field(obj, name.clone(), reg as u64);
+                        v = reg as u64;
+                    }
+                    // Compose reads Typography.bodySmall and ColorScheme fields off objects
+                    // this runtime never constructed. While a composition is on screen, a
+                    // missing object field becomes an empty instance of its declared type.
+                    if v == 0 && op == 0x54 && self.fw.compose_parent != 0 {
+                        let ty = self.dexes[f.dex].fields[w(1) as usize].ty.clone();
+                        if ty.starts_with('L') && !ty.starts_with("Ljava/lang/") {
+                            let created = self.heap.new_obj(&ty);
+                            self.heap.set_field(obj, name.clone(), created as u64);
+                            v = created as u64;
+                        }
+                    }
                     if wide {
                         f.setw(a, v);
                     } else {

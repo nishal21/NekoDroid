@@ -18,6 +18,7 @@ pub struct Session {
     pub package: String,
     pub label: String,
     pub launcher: String,
+    app_class: String,
 }
 
 fn read_zip_entry(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Option<Vec<u8>> {
@@ -58,6 +59,7 @@ struct ManifestInfo {
     package: String,
     label: String,
     launcher: String,
+    app_class: String,
     labels: Vec<(String, String)>,
 }
 
@@ -65,6 +67,7 @@ fn read_manifest(xml: &XmlElement, res: &ResTable) -> ManifestInfo {
     let package = attr_text(res, xml, "package").unwrap_or_default();
     let app = xml.children.iter().find(|c| c.name == "application");
     let label = app.and_then(|a| attr_text(res, a, "label")).unwrap_or_default();
+    let app_class = app.and_then(|a| attr_text(res, a, "name")).map(|n| class_desc(&package, &n)).unwrap_or_default();
     let mut launcher = String::new();
     let mut labels = Vec::new();
     if let Some(app) = app {
@@ -95,7 +98,7 @@ fn read_manifest(xml: &XmlElement, res: &ResTable) -> ManifestInfo {
             }
         }
     }
-    ManifestInfo { package, label, launcher, labels }
+    ManifestInfo { package, label, launcher, app_class, labels }
 }
 
 impl Session {
@@ -131,7 +134,7 @@ impl Session {
         }
         let mut vm = Vm::new(dexes, fw);
         vm.step_limit = 5_000_000;
-        Ok(Session { vm, package: info.package, label: info.label, launcher: info.launcher })
+        Ok(Session { vm, package: info.package, label: info.label, launcher: info.launcher, app_class: info.app_class })
     }
 
     pub fn info_json(&self) -> String {
@@ -145,6 +148,12 @@ impl Session {
     }
 
     pub fn launch(&mut self) -> Result<(), String> {
+        if let Err(f) = self.start_application() {
+            let msg = native::fatal_from(&mut self.vm, f);
+            self.vm.fw.log('E', "nekodroid", &msg);
+            self.vm.fw.launch_note = Some(msg.clone());
+            return if self.content_root() != 0 { Ok(()) } else { Err(msg) };
+        }
         let class = self.launcher.clone();
         let title = self.vm.fw.activity_labels.get(class.as_str()).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| self.label.clone());
         self.vm.fw.now_ms = 0.0;
@@ -275,6 +284,10 @@ impl Session {
     }
 
     pub fn back(&mut self) -> Result<(), String> {
+        if super::series::pop(&mut self.vm) {
+            self.vm.fw.ui_dirty = true;
+            return self.drain();
+        }
         let top = self.vm.fw.top_activity();
         if top == 0 {
             return Ok(());
@@ -293,6 +306,10 @@ impl Session {
 
     pub fn asset(&self, path: &str) -> Option<Vec<u8>> {
         self.vm.fw.read_file(path)
+    }
+
+    pub fn files(&self, prefix: &str) -> String {
+        self.vm.fw.list_files(prefix)
     }
 
     fn content_root(&self) -> u32 {
@@ -359,6 +376,22 @@ impl Session {
         }
         let title = self.vm.fw.activity_labels.get(class.as_ref()).cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| self.label.clone());
         self.start_activity(&class, intent, request, from, &title)
+    }
+
+    fn start_application(&mut self) -> VmResult<()> {
+        let class = self.app_class.clone();
+        if class.is_empty() || !self.vm.is_app_class(&class) {
+            return Ok(());
+        }
+        let obj = self.vm.construct(&class, "<init>()V", &[])?;
+        self.vm.fw.app_obj = obj;
+        if self.vm.has_app_method(obj, "attachBaseContext(Landroid/content/Context;)V") {
+            self.vm.call_virtual(obj, "attachBaseContext(Landroid/content/Context;)V", &[obj])?;
+        }
+        if self.vm.has_app_method(obj, "onCreate()V") {
+            self.vm.call_virtual(obj, "onCreate()V", &[])?;
+        }
+        Ok(())
     }
 
     fn start_activity(&mut self, class: &str, intent: u32, request: i32, from: u32, title: &str) -> VmResult<()> {
@@ -432,9 +465,30 @@ impl Session {
             (v.map(|n| n.on_click).unwrap_or(0), v.and_then(|n| n.xml_onclick.clone()), self.vm.fw.top_activity())
         };
         if listener != 0 {
-            self.vm.call_virtual(listener, "onClick(Landroid/view/View;)V", &[handle])?;
+            let sign_in = self.vm.heap.class_of(listener).is_some_and(|c| c.contains("SignInScreen"));
+            if self.vm.has_app_method(listener, "invoke()Ljava/lang/Object;") {
+                if let Err(err) = self.vm.call_virtual(listener, "invoke()Ljava/lang/Object;", &[]) {
+                    let msg = native::fatal_from(&mut self.vm, err);
+                    self.vm.fw.log('W', "nekodroid", &msg);
+                }
+                if sign_in {
+                    super::series::submit_sign_in(&mut self.vm);
+                } else if self.vm.fw.compose_pane != 0 && self.vm.fw.atsu_stack.is_empty() {
+                    if let Some(class) = self.vm.heap.class_of(self.vm.fw.compose_tab) {
+                        let class = class.to_string();
+                        let _ = super::compose::show_tab(&mut self.vm, &class);
+                    }
+                }
+            } else {
+                self.vm.call_virtual(listener, "onClick(Landroid/view/View;)V", &[handle])?;
+            }
         } else if let Some(name) = xml {
-            if act != 0 {
+            if name.starts_with("atsu-") {
+                super::series::handle(&mut self.vm, &name);
+            } else if let Some(class) = name.strip_prefix("compose-tab:") {
+                self.vm.fw.atsu_stack.clear();
+                super::compose::show_tab(&mut self.vm, class)?;
+            } else if act != 0 {
                 let key = format!("{name}(Landroid/view/View;)V");
                 self.vm.call_virtual(act, &key, &[handle])?;
             }

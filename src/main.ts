@@ -30,6 +30,7 @@ import init, {
   apk_back,
   apk_dialog,
   apk_asset,
+  apk_files,
 } from '../pkg/nekodroid.js';
 
 const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
@@ -280,6 +281,45 @@ function addLog(message: string, type: 'info' | 'success' | 'system' = 'info') {
     consoleLog.removeChild(consoleLog.firstChild!);
   }
 }
+
+let nekoCookie = "";
+
+function rememberCookie(xhr: XMLHttpRequest) {
+  const set = xhr.getResponseHeader("x-neko-set-cookie");
+  if (set) nekoCookie = set;
+}
+
+(globalThis as { __nekoSyncGet?: (url: string) => string }).__nekoSyncGet = (url: string): string => {
+  try {
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", `/__neko_net?u=${encodeURIComponent(url)}`, false);
+    if (nekoCookie) xhr.setRequestHeader("x-neko-cookie", nekoCookie);
+    xhr.send();
+    rememberCookie(xhr);
+    if (xhr.status < 200 || xhr.status >= 300) return "";
+    return xhr.responseText ?? "";
+  } catch {
+    return "";
+  }
+};
+
+(globalThis as { __nekoSyncPost?: (url: string, body: string, contentType: string) => string }).__nekoSyncPost = (
+  url: string,
+  body: string,
+  contentType: string,
+): string => {
+  try {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/__neko_net?u=${encodeURIComponent(url)}`, false);
+    xhr.setRequestHeader("content-type", contentType || "application/json");
+    if (nekoCookie) xhr.setRequestHeader("x-neko-cookie", nekoCookie);
+    xhr.send(body);
+    rememberCookie(xhr);
+    return xhr.responseText ?? "";
+  } catch {
+    return "";
+  }
+};
 
 // ── Main ───────────────────────────────────────────────────────────────
 async function main() {
@@ -869,8 +909,13 @@ async function main() {
     const apkBody = document.getElementById('apk-body')!;
     const apkTitle = document.getElementById('apk-title')!;
     const assetUrls = new Map<string, string>();
+    let hostedHtml = '';
+    let hostedPage = '';
+    let webCacheReady: Promise<void> = Promise.resolve();
 
     const assetUrl = (path: string) => {
+      const remote = path.startsWith("//") ? `https:${path}` : path;
+      if (/^https?:\/\//i.test(remote)) return `/__neko_net?u=${encodeURIComponent(remote)}`;
       const hit = assetUrls.get(path);
       if (hit) return hit;
       const bytes = apk_asset(path);
@@ -878,6 +923,194 @@ async function main() {
       const url = URL.createObjectURL(new Blob([bytes.slice()]));
       assetUrls.set(path, url);
       return url;
+    };
+
+    const mimeOf = (path: string) => {
+      const ext = path.slice(path.lastIndexOf('.') + 1).toLowerCase();
+      switch (ext) {
+        case 'js':
+          return 'text/javascript';
+        case 'mjs':
+          return 'text/javascript';
+        case 'css':
+          return 'text/css';
+        case 'html':
+          return 'text/html';
+        case 'json':
+        case 'map':
+          return 'application/json';
+        case 'png':
+          return 'image/png';
+        case 'jpg':
+        case 'jpeg':
+          return 'image/jpeg';
+        case 'gif':
+          return 'image/gif';
+        case 'webp':
+          return 'image/webp';
+        case 'svg':
+          return 'image/svg+xml';
+        case 'ico':
+          return 'image/x-icon';
+        case 'woff':
+          return 'font/woff';
+        case 'woff2':
+          return 'font/woff2';
+        case 'ttf':
+          return 'font/ttf';
+        default:
+          return 'application/octet-stream';
+      }
+    };
+
+    const publishWeb = (fileMap: Map<string, Uint8Array>) => {
+      webCacheReady = (async () => {
+        if (!("serviceWorker" in navigator)) return;
+        await navigator.serviceWorker.register("/neko-sw.js");
+        await navigator.serviceWorker.ready;
+        if (!navigator.serviceWorker.controller) {
+          await new Promise<void>((resolve) => {
+            const timer = window.setTimeout(resolve, 4000);
+            navigator.serviceWorker.addEventListener("controllerchange", () => {
+              window.clearTimeout(timer);
+              resolve();
+            }, { once: true });
+          });
+        }
+        const cache = await caches.open("neko-apk");
+        const keys = await cache.keys();
+        await Promise.all(keys.map((key) => cache.delete(key)));
+        const puts: Promise<void>[] = [];
+        for (const [web, bytes] of fileMap) {
+          if (web === "/" || web === "/index.html") continue;
+          if (!/\.(m?js|css|json|woff2?|wasm|map)$/i.test(web)) continue;
+          puts.push(cache.put(web, new Response(bytes.slice(), {
+            headers: { "Content-Type": mimeOf(web), "Cache-Control": "no-store" },
+          })).then(() => undefined));
+        }
+        await Promise.all(puts);
+      })();
+    };
+
+    // Files inside the APK are blob URLs. A picture on another host stays a network request.
+    // Script URLs stay as `/_next/...` so the app's loader can find them. The service
+    // worker answers those paths with the file from the APK.
+    const hostPage = (html: string) => {
+      if (html === hostedHtml) return hostedPage;
+      let names: string[] = [];
+      try {
+        names = JSON.parse(apk_files('assets/public/')) as string[];
+      } catch {
+        names = [];
+      }
+      const localHosts = ["localhost", "127.0.0.1", "capacitor.localhost"];
+      try {
+        const cfg = new TextDecoder().decode(apk_asset("assets/capacitor.config.json"));
+        const host = cfg.match(/"hostname"\s*:\s*"([^"]+)"/)?.[1];
+        if (host && !localHosts.includes(host)) localHosts.push(host);
+      } catch {
+        /* this APK has no Capacitor hostname */
+      }
+      const blobs = new Map<string, string>();
+      const files = new Map<string, Uint8Array>();
+      for (const zipPath of names) {
+        if (!zipPath.startsWith('assets/public/') || zipPath.endsWith('/')) continue;
+        const web = `/${zipPath.slice('assets/public/'.length)}`;
+        const bytes = apk_asset(zipPath);
+        if (!bytes || bytes.length === 0) continue;
+        files.set(web, bytes);
+      }
+      publishWeb(files);
+      const webPath = (raw: string) => {
+        let path = raw.split('#')[0].split('?')[0].trim();
+        if (!path || /^(?:blob:|data:|mailto:|javascript:)/i.test(path)) return '';
+        if (path.startsWith('//')) path = `https:${path}`;
+        if (/^[a-z][a-z0-9+.-]*:/i.test(path)) {
+          try {
+            const abs = new URL(path);
+            if (abs.protocol !== 'http:' && abs.protocol !== 'https:') return '';
+            const host = abs.hostname;
+            if (host && !localHosts.includes(host)) return '';
+            path = abs.pathname;
+          } catch {
+            return '';
+          }
+        }
+        if (path.startsWith('./')) path = path.slice(2);
+        if (!path.startsWith('/')) path = `/${path}`;
+        try {
+          path = decodeURIComponent(path);
+        } catch {
+          /* keep the raw path */
+        }
+        return path;
+      };
+      const store = (web: string, bytes: Uint8Array, type: string) => {
+        const url = URL.createObjectURL(new Blob([bytes.slice()], { type }));
+        assetUrls.set(`web:${web}`, url);
+        blobs.set(web, url);
+      };
+      for (const [web, bytes] of files) {
+        if (!web.endsWith('.css')) store(web, bytes, mimeOf(web));
+      }
+      const rewriteUrls = (text: string) =>
+        text.replace(/url\((['"]?)([^)'"]+)\1\)/g, (full, quote: string, path: string) => {
+          const hit = blobs.get(webPath(path));
+          return hit ? `url(${quote}${hit}${quote})` : full;
+        });
+      for (const [web, bytes] of files) {
+        if (!web.endsWith('.css')) continue;
+        store(web, new TextEncoder().encode(rewriteUrls(new TextDecoder().decode(bytes))), 'text/css');
+      }
+      for (const [web, url] of [...blobs]) {
+        if (!web.endsWith("/index.html")) continue;
+        const dir = web.slice(0, -"index.html".length);
+        blobs.set(dir, url);
+        blobs.set(dir.length > 1 ? dir.slice(0, -1) : "/", url);
+      }
+      const mapJson = JSON.stringify(Object.fromEntries(blobs));
+      const origin = JSON.stringify(window.location.origin);
+      const localsJson = JSON.stringify(localHosts);
+      const hook =
+        `<script>window.__nekoAssets=${mapJson};(function(){var map=window.__nekoAssets;var origin=${origin};var locals=${localsJson};` +
+        `function isLocal(h){if(!h)return true;for(var i=0;i<locals.length;i++)if(locals[i]===h)return true;return false}` +
+        `function remap(u){if(typeof u!=="string"||!u)return u;if(u.indexOf("blob:")===0||u.indexOf("data:")===0)return u;` +
+        `var raw=u.slice(0,2)==="//"?"https:"+u:u;var path=raw.split("#")[0],q=path.indexOf("?");var search=q>=0?path.slice(q):"";if(q>=0)path=path.slice(0,q);` +
+        `if(/^[a-z][a-z0-9+.-]*:/i.test(path)){try{var abs=new URL(path);if(abs.protocol!=="http:"&&abs.protocol!=="https:")return u;` +
+        `if(!isLocal(abs.hostname))return raw;path=abs.pathname;}catch(e){return u}}` +
+        `if(path.slice(0,2)==="./")path=path.slice(2);if(path.charAt(0)!=="/")path="/"+path;` +
+        `try{path=decodeURIComponent(path);}catch(e){}var hit=map[path];return hit?hit+search:u}` +
+        `function remapSrcset(v){return String(v).split(",").map(function(part){var bits=part.trim().split(/\\s+/);if(bits[0])bits[0]=remap(bits[0]);return bits.join(" ");}).join(", ")}` +
+        `function rewriteCss(v){return String(v).replace(/url\\((['"]?)([^)'"]+)\\1\\)/g,function(full,q,p){var n=remap(p);return n===p?full:"url("+q+n+q+")";})}` +
+        `function hook(proto,prop,fn){var d=Object.getOwnPropertyDescriptor(proto,prop);if(!d||!d.set||!d.get)return;` +
+        `Object.defineProperty(proto,prop,{configurable:true,get:d.get,set:function(v){d.set.call(this,(fn||remap)(String(v)));}});}` +
+        `hook(HTMLImageElement.prototype,"src");hook(HTMLLinkElement.prototype,"href");hook(HTMLSourceElement.prototype,"src");` +
+        `hook(HTMLImageElement.prototype,"srcset",remapSrcset);hook(HTMLSourceElement.prototype,"srcset",remapSrcset);` +
+        `hook(CSSStyleDeclaration.prototype,"cssText",rewriteCss);` +
+        `var sp=CSSStyleDeclaration.prototype.setProperty;CSSStyleDeclaration.prototype.setProperty=function(name,value,prio){if(typeof value==="string"&&/background|content|mask|border-image|list-style|cursor/.test(name))value=rewriteCss(value);return sp.call(this,name,value,prio);};` +
+        `var sa=Element.prototype.setAttribute;Element.prototype.setAttribute=function(name,value){if(typeof value==="string"){var k=name.toLowerCase();if(k==="src"||k==="href"){var leaf=String(value).split("?")[0].split("#")[0];if(!/\\.m?js$/i.test(leaf)&&leaf.indexOf("/_next/")<0)value=remap(value);}else if(k==="srcset")value=remapSrcset(value);else if(k==="style")value=rewriteCss(value);}return sa.call(this,name,value);};` +
+        `function remote(u){if(typeof u!=="string"||u.indexOf("blob:")===0||u.indexOf("data:")===0)return "";var x=u.slice(0,2)==="//"?"https:"+u:u;` +
+        `if(!/^[a-z][a-z0-9+.-]*:/i.test(x))return "";try{var abs=new URL(x);if(abs.protocol!=="http:"&&abs.protocol!=="https:")return "";` +
+        `if(isLocal(abs.hostname))return "";return abs.href;}catch(e){return ""}}` +
+        `function proxied(u){var n=remote(u);return n?origin+"/__neko_net?u="+encodeURIComponent(n):""}` +
+        `var of=window.fetch;window.fetch=function(input,init){var method="GET",url=input;` +
+        `if(typeof input==="string"){url=remap(input);method=(init&&init.method)||"GET";}` +
+        `else if(input&&input.url){url=remap(input.url);method=(init&&init.method)||input.method||"GET";}` +
+        `var via=/^(GET|HEAD)$/i.test(method)?proxied(typeof url==="string"?url:""):"";` +
+        `if(!via){if(typeof input==="string")input=url;else if(input&&input.url&&url!==input.url)input=new Request(url,input);return of.call(window,input,init);}` +
+        `return of.call(window,via,init).then(function(res){if(res.headers.get("x-neko-net")==="1"&&res.status!==502)return res;return of.call(window,url,init);});};` +
+        `var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(){var args=[].slice.call(arguments);` +
+        `if(typeof args[1]==="string"){args[1]=remap(args[1]);if(/^(GET|HEAD)$/i.test(String(args[0]||"GET"))){var via=proxied(args[1]);if(via)args[1]=via;}}return xo.apply(this,args);};})();</script>`;
+      let out = html.replace(/\s(src|href)=("|')([^"']+)\2/g, (full, attr: string, quote: string, path: string) => {
+        const web = webPath(path);
+        if (web && /\.m?js$/i.test(web)) return ` ${attr}=${quote}${web}${quote}`;
+        const hit = blobs.get(web);
+        return hit ? ` ${attr}=${quote}${hit}${quote}` : full;
+      });
+      out = out.includes('<head>') ? out.replace('<head>', `<head>${hook}`) : hook + out;
+      hostedHtml = html;
+      hostedPage = out;
+      return out;
     };
 
     const px = (n: number) => (n < 0 ? '' : `${n}px`);
@@ -934,7 +1167,8 @@ async function main() {
         input.value = n.text ?? '';
         input.placeholder = n.hint ?? '';
         if (n.pw) input.type = 'password';
-        input.addEventListener('change', () => refresh(() => apk_input(n.h, input.value)));
+        if (n.tc) input.style.color = n.tc;
+        input.addEventListener('input', () => apk_input(n.h, input.value));
         el.appendChild(input);
       } else if (n.k === 'check' || n.k === 'switch' || n.k === 'radio') {
         const input = document.createElement('input');
@@ -966,9 +1200,17 @@ async function main() {
         if (n.html) {
           const frame = document.createElement('iframe');
           frame.className = 'apk-web';
-          frame.sandbox = 'allow-scripts allow-forms';
-          frame.srcdoc = n.html;
+          // Blob asset URLs belong to this page, so the frame stays same-origin.
+          frame.sandbox = 'allow-scripts allow-forms allow-same-origin allow-popups';
           frame.title = n.url || 'WebView';
+          const pageHtml = hostPage(n.html);
+          void webCacheReady.then(async () => {
+            const cache = await caches.open("neko-apk");
+            await cache.put("/__neko_frame.html", new Response(pageHtml, {
+              headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+            }));
+            frame.src = "/__neko_frame.html";
+          });
           el.appendChild(frame);
         } else if (n.url && /^https?:\/\//.test(n.url) && !n.url.includes('://localhost')) {
           const frame = document.createElement('iframe');
@@ -985,7 +1227,14 @@ async function main() {
         el.style.cursor = 'pointer';
         el.addEventListener('click', (ev) => {
           ev.stopPropagation();
-          refresh(() => apk_click(n.h));
+          refresh(() => {
+            document.querySelectorAll<HTMLInputElement>("#apk-body .apk-field").forEach((input) => {
+              const host = input.parentElement;
+              const handle = Number(host?.dataset.h || 0);
+              if (handle) apk_input(handle, input.value);
+            });
+            return apk_click(n.h);
+          });
         });
       }
       for (const child of n.c ?? []) el.appendChild(renderNode(child));
@@ -1067,6 +1316,8 @@ async function main() {
     const openApk = (bytes: Uint8Array, name: string) => {
       assetUrls.forEach((url) => URL.revokeObjectURL(url));
       assetUrls.clear();
+      hostedHtml = '';
+      hostedPage = '';
       if (!load_apk(bytes)) {
         addLog(`Could not read ${name}`, 'system');
         return;

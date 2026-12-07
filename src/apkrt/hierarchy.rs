@@ -167,6 +167,17 @@ const TABLE: &[(&str, &[&str])] = &[
     ("Ljava/lang/AssertionError;", &["Ljava/lang/Error;"]),
     ("Lkotlin/KotlinNullPointerException;", &["Ljava/lang/NullPointerException;"]),
     ("Lkotlin/UninitializedPropertyAccessException;", &["Ljava/lang/RuntimeException;"]),
+    ("Lkotlin/TypeCastException;", &["Ljava/lang/ClassCastException;"]),
+    ("Ljava/lang/reflect/ParameterizedType;", &[OBJECT, "Ljava/lang/reflect/Type;"]),
+    ("Ljava/lang/reflect/GenericArrayType;", &[OBJECT, "Ljava/lang/reflect/Type;"]),
+    ("Ljava/lang/reflect/WildcardType;", &[OBJECT, "Ljava/lang/reflect/Type;"]),
+    ("Ljava/lang/reflect/TypeVariable;", &[OBJECT, "Ljava/lang/reflect/Type;"]),
+    ("Landroidx/compose/runtime/Composer;", &[OBJECT]),
+    ("Landroidx/compose/runtime/GapComposer;", &["Landroidx/compose/runtime/Composer;"]),
+    ("Landroidx/compose/runtime/ComposerImpl;", &["Landroidx/compose/runtime/GapComposer;"]),
+    ("Landroidx/compose/runtime/State;", &[OBJECT]),
+    ("Landroidx/compose/runtime/MutableState;", &["Landroidx/compose/runtime/State;"]),
+    ("Landroidx/compose/runtime/ParcelableSnapshotMutableState;", &["Landroidx/compose/runtime/MutableState;"]),
 ];
 
 pub fn parents(name: &str) -> &'static [&'static str] {

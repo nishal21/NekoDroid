@@ -650,6 +650,12 @@ pub fn apk_asset(path: &str) -> Vec<u8> {
     APK_RT.with(|cell| cell.borrow().as_ref().and_then(|rt| rt.asset(path)).unwrap_or_default())
 }
 
+/// JSON array of zip paths that start with `prefix`.
+#[wasm_bindgen]
+pub fn apk_files(prefix: &str) -> String {
+    APK_RT.with(|cell| cell.borrow().as_ref().map(|rt| rt.files(prefix)).unwrap_or_else(|| "[]".into()))
+}
+
 fn apk_act(f: impl FnOnce(&mut apkrt::Session) -> Result<(), String>) -> String {
     let err = APK_RT.with(|cell| {
         let mut borrow = cell.borrow_mut();

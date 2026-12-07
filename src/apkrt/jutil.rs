@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use super::dexfile::{self, GenType};
 use super::heap::Native;
 use super::native::{
     BoxKind, box_f64, box_i64, box_kind, box_to_string, java_double, java_float, java_hash, new_box, opt_str, s, unbox, utf16,
@@ -1294,6 +1295,30 @@ pub fn by_receiver(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
                 Some(sup) => vm.class_object(&sup) as u64,
                 None => 0,
             },
+            "getGenericSuperclass" => generic_superclass_obj(vm, &name),
+            "getResourceAsStream" => resource_stream(vm, &name, c.obj(0)) as u64,
+            "getClassLoader" => {
+                let key: Rc<str> = Rc::from("Ljava/lang/ClassLoader;->app");
+                if let Some(v) = vm.statics.get(&key).copied() {
+                    v
+                } else {
+                    let o = vm.heap.new_obj("Ljava/lang/ClassLoader;") as u64;
+                    vm.statics.insert(key, o);
+                    o
+                }
+            }
+            "getDeclaredMethod" | "getMethod" | "getDeclaredConstructor" | "getConstructor" => {
+                let m = vm.heap.new_obj("Ljava/lang/reflect/Method;");
+                vm.heap.set_field(m, Rc::from("$name"), c.obj(0) as u64);
+                vm.heap.set_field(m, Rc::from("$class"), this as u64);
+                m as u64
+            }
+            "getDeclaredField" | "getField" => {
+                let m = vm.heap.new_obj("Ljava/lang/reflect/Field;");
+                vm.heap.set_field(m, Rc::from("$name"), c.obj(0) as u64);
+                vm.heap.set_field(m, Rc::from("$class"), this as u64);
+                m as u64
+            }
             "cast" => c.obj(0) as u64,
             _ => return Ok(None),
         })),
@@ -1474,12 +1499,30 @@ fn other_receiver(vm: &mut Vm, c: &NativeCall, class: &str) -> VmResult<Option<u
 pub fn java_util_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
     let class = &*c.class;
     let n = &*c.name;
+    if !c.is_static && class == "Ljava/util/Properties;" {
+        return properties_call(vm, c);
+    }
+    if !c.is_static && class == "Ljava/lang/reflect/ParameterizedType;" {
+        let this = c.this();
+        return Ok(Some(match n {
+            "getActualTypeArguments" => vm.heap.field(this, "$args"),
+            "getRawType" => vm.heap.field(this, "$raw"),
+            "getOwnerType" => vm.heap.field(this, "$owner"),
+            _ => return Ok(None),
+        }));
+    }
+    if !c.is_static && class == "Ljava/lang/reflect/GenericArrayType;" && n == "getGenericComponentType" {
+        return Ok(Some(vm.heap.field(c.this(), "$comp")));
+    }
+    if !c.is_static && class == "Ljava/lang/reflect/TypeVariable;" && n == "getName" {
+        return Ok(Some(vm.heap.field(c.this(), "$name")));
+    }
     if &*c.name == "<init>" && !c.is_static {
         let this = c.this();
         let native = match class {
             "Ljava/util/ArrayList;" | "Ljava/util/LinkedList;" | "Ljava/util/ArrayDeque;" | "Ljava/util/Stack;" | "Ljava/util/Vector;"
             | "Ljava/util/HashSet;" | "Ljava/util/LinkedHashSet;" | "Ljava/util/TreeSet;" | "Ljava/util/concurrent/CopyOnWriteArrayList;"
-            | "Ljava/util/PriorityQueue;" => {
+            | "Ljava/util/concurrent/CopyOnWriteArraySet;" | "Ljava/util/PriorityQueue;" => {
                 let mut items = Vec::new();
                 if c.param_count() == 1 && c.param_char(0) == b'L' && !c.param_types()[0].ends_with("Comparator;") {
                     items = collect_items(vm, c.obj(0))?;
@@ -1917,4 +1960,120 @@ fn radix_str(v: i64, radix: u32) -> String {
         digits.push('-');
     }
     digits.iter().rev().collect()
+}
+
+fn resource_stream(vm: &mut Vm, class_desc: &str, path_obj: u32) -> u32 {
+    let rel_owned = vm.str_of(path_obj).unwrap_or_default();
+    let rel = rel_owned.trim_start_matches('/');
+    if rel.is_empty() || rel.contains("..") {
+        return 0;
+    }
+    let pkg = class_desc.trim_start_matches('L').trim_end_matches(';').rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+    let candidates = [rel.to_string(), format!("{pkg}/{rel}")];
+    let data = candidates.iter().find_map(|path| vm.fw.read_file(path));
+    let Some(data) = data else { return 0 };
+    let cls = vm.heap.intern_class("Ljava/io/ByteArrayInputStream;");
+    vm.heap.alloc(cls, Native::Stream { data: Rc::new(data), pos: 0 })
+}
+
+fn properties_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
+    let this = c.this();
+    match &*c.name {
+        "load" => {
+            let stream = c.obj(0);
+            let bytes = match vm.heap.get(stream).map(|o| &o.native) {
+                Some(Native::Stream { data, .. }) => data.as_ref().clone(),
+                _ => Vec::new(),
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let mut pairs = Vec::new();
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+                    continue;
+                }
+                let (k, v) = line.split_once('=').or_else(|| line.split_once(':')).unwrap_or((line, ""));
+                let ks = s(vm, k.trim()) as u32;
+                let vs = s(vm, v.trim()) as u32;
+                pairs.push((ks, vs));
+            }
+            if let Some(o) = vm.heap.get_mut(this) {
+                o.native = Native::Map(pairs);
+            }
+            Ok(Some(0))
+        }
+        "getProperty" => {
+            let key = vm.str_of(c.obj(0)).unwrap_or_default();
+            let fallback = if c.param_count() > 1 { c.obj(1) } else { 0 };
+            let found = match vm.heap.get(this).map(|o| &o.native) {
+                Some(Native::Map(pairs)) => pairs.iter().find(|(k, _)| vm.heap.str(*k).as_deref() == Some(key.as_str())).map(|(_, v)| *v),
+                _ => None,
+            };
+            Ok(Some(found.unwrap_or(fallback) as u64))
+        }
+        "setProperty" => {
+            let key = c.obj(0);
+            let value = c.obj(1);
+            let old = match vm.heap.get(this).map(|o| &o.native) {
+                Some(Native::Map(pairs)) => {
+                    let ks = vm.heap.str(key);
+                    pairs.iter().find(|(k, _)| vm.heap.str(*k) == ks).map(|(_, v)| *v)
+                }
+                _ => None,
+            };
+            if let Some(o) = vm.heap.get_mut(this) {
+                if let Native::Map(pairs) = &mut o.native {
+                    pairs.push((key, value));
+                } else {
+                    o.native = Native::Map(vec![(key, value)]);
+                }
+            }
+            Ok(Some(old.unwrap_or(0) as u64))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn generic_superclass_obj(vm: &mut Vm, name: &str) -> u64 {
+    if name == "Ljava/lang/Object;" {
+        return 0;
+    }
+    let sig = vm.classes.get(name).and_then(|cl| cl.signature.clone());
+    if let Some(sig) = sig {
+        if let Some(g) = dexfile::generic_superclass(&sig) {
+            return reify_type(vm, &g) as u64;
+        }
+    }
+    let sup = vm.classes.get(name).and_then(|cl| cl.super_name.clone());
+    match sup {
+        Some(s) => vm.class_object(&s) as u64,
+        None => 0,
+    }
+}
+
+fn reify_type(vm: &mut Vm, g: &GenType) -> u32 {
+    match g {
+        GenType::Raw(desc) => vm.class_object(desc),
+        GenType::Var(name) => {
+            let o = vm.heap.new_obj("Ljava/lang/reflect/TypeVariable;");
+            let ns = s(vm, name);
+            vm.heap.set_field(o, Rc::from("$name"), ns);
+            o
+        }
+        GenType::Array(inner) => {
+            let o = vm.heap.new_obj("Ljava/lang/reflect/GenericArrayType;");
+            let comp = reify_type(vm, inner);
+            vm.heap.set_field(o, Rc::from("$comp"), comp as u64);
+            o
+        }
+        GenType::Param { raw, args } => {
+            let o = vm.heap.new_obj("Ljava/lang/reflect/ParameterizedType;");
+            let raw_c = vm.class_object(raw);
+            vm.heap.set_field(o, Rc::from("$raw"), raw_c as u64);
+            let items: Vec<u64> = args.iter().map(|a| reify_type(vm, a) as u64).collect();
+            let arr = vm.heap.new_array("[Ljava/lang/reflect/Type;", items);
+            vm.heap.set_field(o, Rc::from("$args"), arr as u64);
+            o
+        }
+    }
 }

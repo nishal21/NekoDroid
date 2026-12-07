@@ -95,6 +95,7 @@ pub struct FwState {
     pub dialogs: Vec<Dialog>,
     pub ui_dirty: bool,
     pub app_obj: u32,
+    pub uncaught: u32,
     pub resources_obj: u32,
     pub inflater_obj: u32,
     pub main_thread: u32,
@@ -110,6 +111,20 @@ pub struct FwState {
     pub xml_parsers: Vec<(u32, XmlPull)>,
     pub launch_note: Option<String>,
     pub compose_noted: bool,
+    pub compose_parent: u32,
+    pub compose_activity: u32,
+    pub compose_empty: u32,
+    pub compose_composer: u32,
+    pub compose_screen: u32,
+    pub compose_pane: u32,
+    pub compose_bar: u32,
+    pub compose_tab: u32,
+    pub compose_depth: u32,
+    pub compose_nodes: u32,
+    pub compose_errors: u32,
+    /// Series, chapter, and sign-in pages pushed over the current tab.
+    pub atsu_stack: Vec<Rc<str>>,
+    pub atsu_inputs: u32,
 }
 
 impl FwState {
@@ -119,6 +134,37 @@ impl FwState {
         let mut out = Vec::with_capacity(f.size() as usize);
         f.read_to_end(&mut out).ok()?;
         Some(out)
+    }
+
+    /// Zip paths under `prefix`, as a JSON array. Used to host `assets/public` in the WebView.
+    pub fn list_files(&self, prefix: &str) -> String {
+        let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(&self.apk[..])) else {
+            return "[]".into();
+        };
+        let mut names = Vec::new();
+        for i in 0..zip.len() {
+            let Ok(file) = zip.by_index(i) else { continue };
+            let name = file.name();
+            if name.starts_with(prefix) && !name.ends_with('/') {
+                names.push(name.to_string());
+            }
+        }
+        let mut out = String::from("[");
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            for ch in name.chars() {
+                if ch == '\\' || ch == '"' {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out.push('"');
+        }
+        out.push(']');
+        out
     }
 
     pub fn log(&mut self, level: char, tag: &str, msg: &str) {
@@ -771,6 +817,16 @@ fn context_call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
         }
         "getWindowManager" => vm.heap.new_obj("Landroid/view/WindowManager;") as u64,
         "getPackageManager" => vm.heap.new_obj("Landroid/content/pm/PackageManager;") as u64,
+        "getApplicationInfo" => {
+            let info = vm.heap.new_obj("Landroid/content/pm/ApplicationInfo;");
+            let pkg = vm.fw.package.clone();
+            let ps = s(vm, &pkg);
+            vm.heap.set_field(info, Rc::from("packageName"), ps);
+            let bundle = vm.heap.intern_class("Landroid/os/Bundle;");
+            let md = vm.heap.alloc(bundle, Native::Intent(Box::new(IntentData::default())));
+            vm.heap.set_field(info, Rc::from("metaData"), md as u64);
+            info as u64
+        },
         "getContentResolver" => vm.heap.new_obj("Landroid/content/ContentResolver;") as u64,
         "getLifecycle" => vm.heap.new_obj("Landroidx/lifecycle/Lifecycle;") as u64,
         "getViewModelStore" => vm.heap.new_obj("Landroidx/lifecycle/ViewModelStore;") as u64,
@@ -1038,6 +1094,17 @@ fn service_object(vm: &mut Vm, name: &str) -> u64 {
     vm.heap.new_obj(class) as u64
 }
 
+fn join_file(parent: &str, child: &str) -> String {
+    if child.starts_with('/') || parent.is_empty() {
+        return child.to_string();
+    }
+    if parent.ends_with('/') {
+        format!("{parent}{child}")
+    } else {
+        format!("{parent}/{child}")
+    }
+}
+
 pub fn call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
     let class = c.class.clone();
     let n = &*c.name;
@@ -1096,6 +1163,21 @@ pub fn call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
                 return Ok(Some(0));
             }
             _ => {}
+        }
+        if &*class == "Ljava/io/File;" {
+            let types = c.param_types();
+            let path = match types.as_slice() {
+                ["Ljava/lang/String;"] => vm.str_of(c.obj(0)).unwrap_or_default(),
+                ["Ljava/lang/String;", "Ljava/lang/String;"] => join_file(&vm.str_of(c.obj(0)).unwrap_or_default(), &vm.str_of(c.obj(1)).unwrap_or_default()),
+                ["Ljava/io/File;", "Ljava/lang/String;"] => {
+                    let parent = vm.str_of(vm.heap.field(c.obj(0), "$s") as u32).unwrap_or_default();
+                    join_file(&parent, &vm.str_of(c.obj(1)).unwrap_or_default())
+                }
+                _ => vm.str_of(c.obj(0)).unwrap_or_else(|_| "/".into()),
+            };
+            let h = s(vm, &path);
+            vm.heap.set_field(this, Rc::from("$s"), h);
+            return Ok(Some(0));
         }
         if &*class == "Landroid/os/Handler;" {
             return handler_call(vm, c);
@@ -1257,7 +1339,32 @@ pub fn call(vm: &mut Vm, c: &NativeCall) -> VmResult<Option<u64>> {
             }
             return Ok(None);
         }
-        "Ljava/util/UUID;" | "Ljava/io/File;" if n == "toString" || n == "getAbsolutePath" || n == "getPath" => return Ok(Some(vm.heap.field(this, "$s"))),
+        "Ljava/util/UUID;" if n == "toString" => return Ok(Some(vm.heap.field(this, "$s"))),
+        "Ljava/io/File;" => {
+            let path = vm.str_of(vm.heap.field(this, "$s") as u32).unwrap_or_default();
+            return Ok(Some(match n {
+                "toString" | "getAbsolutePath" | "getPath" | "getCanonicalPath" => s(vm, &path),
+                "getName" => {
+                    let name = path.rsplit('/').next().unwrap_or(&path);
+                    s(vm, name)
+                }
+                "getParent" | "getParentFile" => {
+                    let parent = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                    if n == "getParent" {
+                        s(vm, parent)
+                    } else {
+                        let f = vm.heap.new_obj("Ljava/io/File;");
+                        let h = s(vm, parent);
+                        vm.heap.set_field(f, Rc::from("$s"), h);
+                        f as u64
+                    }
+                }
+                "exists" | "isDirectory" | "isFile" | "canRead" | "canWrite" | "mkdir" | "mkdirs" | "isAbsolute" => 1,
+                "length" => 0,
+                "delete" | "createNewFile" => 1,
+                _ => return Ok(None),
+            }));
+        }
         "Landroid/app/AlertDialog;" | "Landroidx/appcompat/app/AlertDialog;" | "Landroid/app/Dialog;" => {
             return Ok(Some(match n {
                 "show" => {

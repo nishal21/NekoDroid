@@ -600,8 +600,13 @@ pub fn ensure_view(vm: &mut Vm, obj: u32) {
 
 pub fn new_view(vm: &mut Vm, class: &str) -> u32 {
     let kind = kind_for_class(vm, class);
+    let mut node = ViewNode::new(kind);
+    if kind == ViewKind::Web {
+        node.width = MATCH;
+        node.height = MATCH;
+    }
     let c = vm.heap.intern_class(class);
-    vm.heap.alloc(c, Native::View(Box::new(ViewNode::new(kind))))
+    vm.heap.alloc(c, Native::View(Box::new(node)))
 }
 
 fn build(vm: &mut Vm, el: &XmlElement, ctx: u32) -> VmResult<Vec<u32>> {
